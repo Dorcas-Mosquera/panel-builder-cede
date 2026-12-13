@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "Si utiliza este software, cítelo de la siguiente manera."
+title: "Panel Builder: constructor de paneles socioeconómicos municipales"
+type: software
+authors:
+  - family-names: "Caicedo Mosquera"
+    given-names: "Dorcas Saray"
+    orcid: "https://orcid.org/0000-0001-7061-5973"
+    affiliation: "Universidad de los Llanos"
+repository-code: "https://github.com/Dorcas-Mosquera/panel-builder-cede"
+date-released: 2026-12-12
+keywords:
+  - R
+  - Shiny
+  - datos de panel
+  - municipios de Colombia
+  - Panel Municipal del CEDE
