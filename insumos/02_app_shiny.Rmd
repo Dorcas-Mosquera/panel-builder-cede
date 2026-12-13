@@ -1,0 +1,1775 @@
+---
+title: "Panel Builder — Notebook 2: Aplicación Shiny"
+subtitle: "Genera la app (UI, servidor y CSS), la verifica, la lanza y la prepara para compartir"
+author: "Dorcas Saray Caicedo Mosquera - Economista"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+# Cómo usar este notebook
+
+Ejecuta las celdas **en orden y en modo Source** (no Visual). Cada celda escribe un archivo de la app dentro de `ruta/a/panel-builder/app/`, que ya contiene la carpeta `data/` creada por el Notebook 1.
+
+| Celda | Qué hace | Archivo que genera |
+|------------------------|------------------------|------------------------|
+| 1 | Configuración y verificaciones | — |
+| 2 | Estilos con la paleta oficial | `app/www/styles.css` |
+| 3 | Interacciones del navegador | `app/www/app.js` |
+| 4 | La aplicación (UI + servidor) | `app/app.R` |
+| 5 | Lanzador para compañeros | `Iniciar_Panel_Builder.bat`, `instalar_paquetes.R`, `iniciar_app.R`, `LEEME.txt` |
+| 6 | Verificación sin abrir la app | — |
+| 7 | Abre la app en tu navegador | — |
+| 8 | Prepara la carpeta para la memoria USB | `Panel_Builder_compartir/` |
+
+**Para modificar la app** (textos, colores, lógica), edita la celda correspondiente y vuelve a ejecutarla junto con la celda 7. El código fuente vive en este notebook; los archivos de `app/` se regeneran cada vez.
+
+## Decisiones de diseño que debes conocer
+
+-   **Catálogo:** con el modo estricto **apagado** se muestran las variables con al menos un dato en tu territorio y periodo (las que tienen vacíos llevan la etiqueta "Cobertura parcial"). Las variables sin ningún dato para tu selección no se muestran porque solo producirían columnas vacías. Con el modo estricto **encendido** solo aparecen las de cobertura completa.
+-   **Las 38 variables totalmente vacías** de Agricultura no aparecen en el catálogo.
+-   **Municipios sin polígono** (por ejemplo, Mapiripana) no se ven en el mapa, pero se pueden elegir desde la lista y sí se exportan.
+-   **Exportación según el nivel:**
+    -   **Municipal:** una fila por municipio y año (`codmpio`, `coddepto`, `departamento`, `municipio`, `ano` y tus variables).
+    -   **Departamental:** una fila por departamento y año. **Nacional:** una fila por año. Los conteos, hectáreas, toneladas, pesos y dicótomas se **suman** (una dicótoma sumada es el número de municipios con valor 1). Las tasas, porcentajes, índices, coberturas y rendimientos se **promedian ponderando por `pobl_tot`**; si un año no tiene población, se usa la del año más cercano de cada municipio. Las variables sin unidad en el diccionario se suman con advertencia. Las categóricas no aparecen en estos niveles. Cada variable trae una columna `__n_mpios` con cuántos municipios aportaron dato, para compararla con `n_municipios_territorio`.
+    -   Si dos variables de paneles distintos tienen el mismo nombre técnico, se renombran como `nombre__panel`. En Excel se incluyen las hojas **Diccionario** y **Acerca de**; en CSV el diccionario se descarga aparte. Los vacíos quedan como celdas en blanco (NA).
+-   **Accesibilidad (WCAG):** el texto blanco sobre `#958BD9` tiene un contraste de 3:1. Cumple para texto grande, pero no para texto normal (AA pide 4.5:1). Se respetó la especificación. Si quieres cumplir AA en todos los botones, en la celda 2 cambia `--texto-sobre-primario: #FFFFFF;` por `--texto-sobre-primario: #1F1A3A;`. Además, toda la app funciona con teclado: el mapa tiene listas equivalentes.
+-   **Tipografías:** Poppins (títulos) e Inter (texto) se cargan de Google Fonts. Sin internet, la app usa automáticamente Segoe UI, la fuente de Windows; no se rompe nada.
+
+------------------------------------------------------------------------
+
+# Celda 1 — Configuración y verificaciones
+
+```{r configuracion}
+# ---- Rutas (la variable de entorno solo existe para pruebas) ----
+RUTA_BASE <- Sys.getenv("PANEL_BUILDER_BASE", "ruta/a/panel-builder")
+RUTA_APP  <- file.path(RUTA_BASE, "app")
+RUTA_WWW  <- file.path(RUTA_APP, "www")
+dir.create(RUTA_WWW, recursive = TRUE, showWarnings = FALSE)
+
+# ---- Datos generados por el Notebook 1 ----
+requeridos <- file.path(RUTA_APP, "data", c(
+  "diccionario_maestro.rds", "universo_geografico.rds", "mapa_departamentos.rds",
+  "mapa_municipios.rds", "cobertura_var_mpio.parquet",
+  paste0("paneles/", c("generales", "gobierno", "conflicto", "educacion", "agricultura", "salud"), ".parquet")))
+faltan_datos <- requeridos[!file.exists(requeridos)]
+if (length(faltan_datos)) stop("Faltan salidas del Notebook 1:\n  ", paste(faltan_datos, collapse = "\n  "), call. = FALSE)
+
+# ---- Paquetes de la app ----
+paquetes_app <- c("shiny", "bslib", "shinyWidgets", "leaflet", "sf", "dplyr",
+                  "arrow", "openxlsx", "readr", "stringi", "htmltools")
+faltan_pq <- paquetes_app[!vapply(paquetes_app, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltan_pq)) {
+  stop("Instala primero en la consola:\n  install.packages(c(",
+       paste0('"', faltan_pq, '"', collapse = ", "), "))", call. = FALSE)
+}
+if (utils::packageVersion("dplyr") < "1.1.0") stop("Actualiza dplyr: install.packages('dplyr')", call. = FALSE)
+
+# ---- Escritor de archivos: UTF-8 exacto en Windows (CRLF opcional para .bat) ----
+escribir_archivo <- function(texto, ruta, crlf = FALSE) {
+  texto  <- sub("^\r?\n", "", enc2utf8(texto))   # quita el salto inicial del texto r"---[...]---"
+  lineas <- strsplit(texto, "\n", fixed = TRUE)[[1]]
+  con <- file(ruta, open = "wb")
+  on.exit(close(con))
+  writeLines(lineas, con, sep = if (crlf) "\r\n" else "\n", useBytes = TRUE)
+  message("✔ ", sub(paste0(RUTA_BASE, "/"), "", ruta, fixed = TRUE), " (", length(lineas), " líneas)")
+}
+
+message("✔ Configuración lista. App en: ", RUTA_APP)
+```
+
+# Celda 2 — Estilos (`www/styles.css`)
+
+Paleta oficial en variables `:root`, sobrescritura de Bootstrap/Shiny, Flexbox/Grid y estados `:hover`/`:active`. También respeta la preferencia de "reducir movimiento" del sistema.
+
+```{r css}
+css <- r"---[
+/* =============================================================================
+   Panel Builder — styles.css
+   Paleta y reglas de la especificación de diseño. Sobrescribe Bootstrap/Shiny.
+   ============================================================================= */
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Poppins:wght@600;700&display=swap");
+
+:root {
+  /* Paleta oficial */
+  --fondo: #FDF2EF;          /* Fondo principal */
+  --fondo-sec: #C6B4D9;      /* Fondo secundario / bordes */
+  --apoyo: #B5A0D3;          /* Elementos de apoyo */
+  --primario: #958BD9;       /* Color primario / acciones */
+  --acento: #BE90DB;         /* Acento / selección / hover */
+  --alerta: #FDDBD2;         /* Alertas y destacados */
+
+  /* Texto y estados (añadidos para legibilidad y WCAG) */
+  --texto: #2E2A3D;
+  --texto-sec: #6B6480;
+  --primario-oscuro: #5A4FB3;      /* títulos y enlaces sobre fondos claros (contraste AA) */
+  --texto-sobre-primario: #FFFFFF; /* blanco según la especificación; ver nota en el notebook */
+  --exito: #2E7D5B;
+  --exito-fondo: #E4F3EB;
+  --aviso: #9A4A06;
+  --error-suave: #F6B3B3;
+
+  /* Forma y profundidad */
+  --radio: 12px;
+  --radio-grande: 16px;
+  --sombra: 0 4px 12px rgba(149, 139, 217, 0.15);
+  --sombra-hover: 0 8px 24px rgba(149, 139, 217, 0.3);
+  --transicion: all 0.3s ease-in-out;
+
+  --fuente-titulos: "Poppins", "Segoe UI", system-ui, sans-serif;
+  --fuente-texto: "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+/* ---------- Base ---------- */
+body {
+  background: var(--fondo);
+  color: var(--texto);
+  font-family: var(--fuente-texto);
+  line-height: 1.55;
+}
+h1, h2, h3, h4 { font-family: var(--fuente-titulos); color: var(--texto); }
+h2 { font-size: 1.75rem; font-weight: 700; margin-bottom: 0.25rem; }
+h2:focus, h1:focus { outline: none; }
+code { color: var(--texto-sec); background: none; font-size: 0.8rem; }
+a { color: var(--primario-oscuro); }
+
+:focus-visible { outline: 3px solid var(--primario-oscuro); outline-offset: 2px; }
+
+.saltar-enlace { position: absolute; left: -9999px; top: 0; }
+.saltar-enlace:focus { left: 1rem; top: 1rem; z-index: 2000; background: #fff; padding: 0.5rem 1rem; border-radius: var(--radio); }
+
+body > .container-fluid { padding-left: 0; padding-right: 0; }
+main { max-width: 1320px; margin: 0 auto; padding: 1.5rem 1.5rem 3rem; min-height: 70vh; }
+.paso__ayuda { color: var(--texto-sec); max-width: 70ch; }
+.paso--centrado { max-width: 760px; margin: 0 auto; text-align: center; }
+.paso--centrado .paso__ayuda { margin: 0 auto; }
+.paso--angosto { max-width: 860px; margin: 0 auto; }
+.vacio { color: var(--texto-sec); font-style: italic; }
+.contador { font-weight: 600; color: var(--primario-oscuro); margin-top: 1rem; }
+.nota { color: var(--texto-sec); font-size: 0.9rem; }
+
+/* ---------- Barra superior ---------- */
+.barra {
+  display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+  background: #fff; padding: 0.9rem 1.5rem;
+  box-shadow: 0 2px 10px rgba(149, 139, 217, 0.12);
+  position: sticky; top: 0; z-index: 1000;
+}
+.barra__marca { font-family: var(--fuente-titulos); font-weight: 700; font-size: 1.35rem; color: var(--primario); }
+.barra__lema { color: var(--texto-sec); font-size: 0.9rem; }
+.barra__reiniciar { margin-left: auto; color: var(--primario-oscuro); font-weight: 500; }
+
+/* ---------- Stepper (los pasos sí son una secuencia) ---------- */
+.stepper { background: #fff; border-bottom: 1px solid var(--fondo-sec); }
+.stepper ol { list-style: none; display: flex; gap: 0.25rem; margin: 0 auto; padding: 0.6rem 1.5rem; max-width: 1320px; overflow-x: auto; }
+.stepper__item { flex: 1; min-width: 110px; }
+.stepper__boton {
+  width: 100%; display: flex; align-items: center; gap: 0.5rem;
+  background: none; border: none; padding: 0.4rem 0.5rem; border-radius: var(--radio);
+  color: var(--texto-sec); font-size: 0.9rem; transition: var(--transicion);
+}
+.stepper__boton:not(:disabled):hover { background: var(--fondo); }
+.stepper__boton:disabled { cursor: default; opacity: 0.55; }
+.stepper__numero {
+  display: inline-grid; place-items: center; width: 1.8rem; height: 1.8rem; border-radius: 50%;
+  border: 2px solid var(--fondo-sec); font-weight: 600; flex-shrink: 0;
+}
+.stepper__item--hecho .stepper__numero { background: var(--fondo-sec); border-color: var(--fondo-sec); color: var(--texto); }
+.stepper__item--actual .stepper__numero { background: var(--primario); border-color: var(--primario); color: var(--texto-sobre-primario); }
+.stepper__item--actual .stepper__etiqueta { color: var(--texto); font-weight: 600; }
+
+/* ---------- Botones ---------- */
+.btn { border-radius: var(--radio); transition: var(--transicion); font-weight: 600; }
+.btn-primary, .btn-primary:focus {
+  background: var(--primario); color: var(--texto-sobre-primario); border: none;
+  padding: 0.65rem 1.4rem; box-shadow: var(--sombra);
+}
+.btn-primary:hover:not(:disabled) { background: var(--acento); color: var(--texto-sobre-primario); transform: scale(1.02); box-shadow: var(--sombra-hover); }
+.btn-primary:active:not(:disabled) { transform: scale(0.98); }
+.btn:disabled, .btn[disabled] { background: #E4DFEA !important; color: #8A8499 !important; box-shadow: none !important; transform: none !important; cursor: not-allowed; }
+.btn-grande { font-size: 1.1rem; padding: 0.85rem 2rem; }
+.btn-secundario { background: #fff; color: var(--primario-oscuro); border: 2px solid var(--fondo-sec); padding: 0.55rem 1.2rem; }
+.btn-secundario:hover { border-color: var(--acento); background: var(--fondo); color: var(--primario-oscuro); }
+.btn-texto { background: none; border: none; color: var(--primario-oscuro); text-decoration: underline; }
+.btn-sm { font-size: 0.85rem; padding: 0.35rem 0.8rem; }
+
+.navegacion { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 2rem; flex-wrap: wrap; }
+.navegacion__derecha { display: flex; align-items: center; gap: 1rem; margin-left: auto; }
+.navegacion__pista { color: var(--texto-sec); font-size: 0.9rem; }
+
+/* ---------- Paso 0: bienvenida ---------- */
+.splash { display: grid; grid-template-columns: 1.1fr 1fr; gap: 3rem; align-items: center; min-height: 70vh; }
+.splash__titulo {
+  font-family: var(--fuente-titulos); font-weight: 700; color: var(--primario);
+  font-size: clamp(3rem, 7vw, 5.5rem); line-height: 0.95; letter-spacing: -0.03em; margin-bottom: 1rem;
+}
+.splash__subtitulo { font-family: var(--fuente-titulos); font-size: 1.35rem; font-weight: 600; color: var(--texto); margin-bottom: 1.25rem; }
+.splash__mensaje { max-width: 52ch; color: var(--texto-sec); font-size: 1.05rem; margin-bottom: 2rem; }
+.splash-grilla { display: grid; grid-template-columns: repeat(16, 1fr); gap: 5px; }
+.splash-celda {
+  aspect-ratio: 1; border-radius: 4px; background: var(--c);
+  animation: llenar 0.6s ease-out both; animation-delay: var(--d);
+}
+@keyframes llenar { from { background: transparent; box-shadow: inset 0 0 0 1px var(--fondo-sec); transform: scale(0.6); } to { transform: scale(1); } }
+.splash__pie { margin-top: 0.9rem; color: var(--texto-sec); font-size: 0.9rem; text-align: right; }
+
+/* ---------- Paso 1: alcance ---------- */
+.grilla-alcance { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem; margin-top: 2rem; }
+.opcion-alcance {
+  display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 0.5rem;
+  background: #fff; border: 2px solid transparent; border-radius: var(--radio-grande);
+  padding: 2rem 1.75rem; box-shadow: var(--sombra); min-height: 220px;
+}
+.opcion-alcance:hover { border-color: var(--acento); transform: translateY(-5px); box-shadow: var(--sombra-hover); }
+.opcion-alcance:active { transform: scale(0.98); }
+.opcion-alcance__icono { font-size: 2.2rem; color: var(--primario); margin-bottom: 0.75rem; }
+.opcion-alcance__titulo { font-family: var(--fuente-titulos); font-size: 1.5rem; font-weight: 700; color: var(--texto); }
+.opcion-alcance__texto { color: var(--texto-sec); font-weight: 400; }
+
+/* ---------- Paso 2: territorio ---------- */
+.territorio { display: grid; grid-template-columns: 1.6fr 1fr; gap: 1.5rem; margin-top: 1.25rem; }
+.territorio__mapa, .territorio__panel { background: #fff; border-radius: var(--radio-grande); box-shadow: var(--sombra); padding: 1rem; }
+.territorio__panel { padding: 1.5rem; }
+.leaflet-container { background: #fff !important; border-radius: var(--radio); font-family: var(--fuente-texto); }
+.botones-rapidos { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.25rem 0 1rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.chip { display: inline-flex; align-items: center; gap: 0.35rem; background: var(--fondo); border: 1px solid var(--fondo-sec); border-radius: 999px; padding: 0.2rem 0.4rem 0.2rem 0.8rem; font-size: 0.9rem; }
+.chip__quitar { border: none; background: var(--alerta); border-radius: 50%; width: 1.4rem; height: 1.4rem; line-height: 1; transition: var(--transicion); }
+.chip__quitar:hover { background: var(--error-suave); }
+
+/* Lista desplegable (bootstrap-select) */
+.bootstrap-select .dropdown-toggle { background: #fff !important; border: 2px solid var(--fondo-sec) !important; border-radius: var(--radio) !important; color: var(--texto) !important; }
+.bootstrap-select .dropdown-menu { border-radius: var(--radio); border-color: var(--fondo-sec); box-shadow: var(--sombra); }
+.bootstrap-select .dropdown-menu li a.active, .bootstrap-select .dropdown-item.active { background: var(--primario); color: #fff; }
+.bootstrap-select .dropdown-header { color: var(--primario-oscuro); font-weight: 600; }
+
+/* ---------- Paso 3: periodo ---------- */
+.periodo__rango { font-family: var(--fuente-titulos); font-size: clamp(2rem, 5vw, 3rem); font-weight: 700; color: var(--primario-oscuro); margin: 1.5rem 0 0.5rem; }
+.periodo__slider { background: #fff; border-radius: var(--radio-grande); box-shadow: var(--sombra); padding: 1.5rem 2rem 1rem; margin-bottom: 1rem; text-align: left; }
+.irs--shiny .irs-line { background: var(--fondo-sec); border: none; border-radius: 999px; }
+.irs--shiny .irs-bar { background: var(--primario); border: none; }
+.irs--shiny .irs-line, .irs--shiny .irs-bar { top: 25px !important; height: 10px !important; }
+.irs--shiny .irs-handle { background: #fff; border: 3px solid var(--primario); width: 26px; height: 26px; top: 17px; box-shadow: 0 2px 8px rgba(149, 139, 217, 0.4); }
+.irs--shiny .irs-handle:hover, .irs--shiny .irs-handle.state_hover { background: var(--alerta); }
+.irs--shiny .irs-from, .irs--shiny .irs-to, .irs--shiny .irs-single { background: var(--primario-oscuro); color: #fff; font-size: 0.85rem; }
+.irs--shiny .irs-min, .irs--shiny .irs-max { background: var(--fondo); color: var(--texto-sec); }
+
+/* ---------- Paso 4: categorías ---------- */
+.grilla-categorias { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.25rem; margin-top: 1.5rem; }
+.cat-card {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 0.35rem; text-align: left;
+  background: #fff; border: 2px solid #E6E0EE; border-radius: var(--radio-grande);
+  padding: 1.6rem 1.5rem; transition: var(--transicion); box-shadow: var(--sombra);
+}
+.cat-card:hover { border-color: var(--acento); transform: translateY(-5px); box-shadow: var(--sombra-hover); }
+.cat-card__icono { font-size: 1.8rem; color: var(--primario); margin-bottom: 0.5rem; }
+.cat-card__titulo { font-family: var(--fuente-titulos); font-weight: 600; font-size: 1.15rem; color: var(--texto); }
+.cat-card__texto { color: var(--texto-sec); font-size: 0.92rem; }
+.cat-card__conteo { margin-top: auto; padding-top: 0.6rem; font-weight: 600; color: var(--primario-oscuro); font-size: 0.9rem; }
+.cat-card__check {
+  position: absolute; top: 0.8rem; right: 0.8rem; width: 1.8rem; height: 1.8rem; border-radius: 50%;
+  display: grid; place-items: center; background: var(--primario); color: #fff; opacity: 0; transform: scale(0.4); transition: var(--transicion);
+}
+.cat-card.activa { background: var(--alerta); border: 3px solid var(--primario); animation: pop 0.35s ease-out; }
+.cat-card.activa .cat-card__check { opacity: 1; transform: scale(1); }
+@keyframes pop { 0% { transform: scale(1); } 50% { transform: scale(1.04); } 100% { transform: scale(1); } }
+
+/* ---------- Paso 5: catálogo ---------- */
+.catalogo-layout { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 1.75rem; align-items: start; }
+.catalogo__herramientas { display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap; margin: 1rem 0 0.5rem; }
+.buscador { position: relative; flex: 1 1 420px; }
+.buscador .form-group { margin: 0; }
+.buscador input {
+  height: 3.2rem; padding-left: 2.9rem; border-radius: var(--radio); border: 2px solid var(--fondo-sec);
+  font-size: 1rem; box-shadow: var(--sombra);
+}
+.buscador input:focus { border-color: var(--primario); box-shadow: 0 0 0 4px rgba(149, 139, 217, 0.25); }
+.buscador__icono { position: absolute; left: 1rem; top: 50%; transform: translateY(-50%); color: var(--primario); z-index: 2; }
+.modo-estricto { flex: 0 1 360px; background: #fff; border-radius: var(--radio); padding: 0.6rem 1rem; box-shadow: var(--sombra); }
+.modo-estricto .form-group { margin: 0; }
+.modo-estricto .material-switch { display: flex; align-items: center; gap: 0.75rem; }
+.modo-estricto .material-switch > label.switch { flex-shrink: 0; margin: 0 0.25rem 0 0; }
+.modo-estricto .material-switch > label:not(.switch) { white-space: normal; line-height: 1.3; margin: 0; cursor: pointer; }
+.modo-estricto label { font-weight: 600; }
+.material-switch > input[type="checkbox"]:checked + label::after { background: var(--primario); }
+.material-switch > input[type="checkbox"]:checked + label::before { background: var(--fondo-sec); opacity: 1; }
+.catalogo__resumen { color: var(--texto-sec); margin-bottom: 1rem; }
+
+.acordeon { background: rgba(255, 255, 255, 0.6); border-radius: var(--radio-grande); margin-bottom: 1rem; border: 1px solid #EDE4F3; }
+.acordeon > summary {
+  cursor: pointer; list-style: none; padding: 1rem 1.25rem; font-family: var(--fuente-titulos);
+  font-weight: 600; font-size: 1.1rem; display: flex; align-items: center; gap: 0.6rem; border-radius: var(--radio-grande);
+}
+.acordeon > summary::-webkit-details-marker { display: none; }
+.acordeon > summary::after { content: "▾"; margin-left: auto; color: var(--primario); transition: var(--transicion); }
+.acordeon:not([open]) > summary::after { transform: rotate(-90deg); }
+.acordeon > summary .fa, .acordeon > summary svg { color: var(--primario); }
+.grilla-tarjetas { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1rem; padding: 0 1.25rem 1.25rem; }
+.mostrar-mas, .grilla-tarjetas > .vacio { grid-column: 1 / -1; text-align: center; }
+
+.var-card {
+  display: flex; flex-direction: column; gap: 0.5rem; background: #fff;
+  border: 2px solid transparent; border-radius: var(--radio-grande);
+  padding: 1.25rem; box-shadow: var(--sombra); transition: var(--transicion);
+}
+.var-card:hover { transform: translateY(-5px); box-shadow: var(--sombra-hover); border-color: var(--acento); }
+.var-card--en-panel { border-color: var(--primario); }
+.var-card__cabecera { display: flex; justify-content: space-between; gap: 0.75rem; align-items: flex-start; }
+.var-card__titulo { font-size: 1rem; font-weight: 600; line-height: 1.35; margin: 0; }
+.var-card__tecnico { font-size: 0.78rem; color: var(--texto-sec); word-break: break-all; }
+.var-card__tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.25rem; }
+.btn-ficha {
+  flex-shrink: 0; width: 2rem; height: 2rem; border-radius: 50%; border: 2px solid var(--fondo-sec);
+  background: #fff; color: var(--primario-oscuro); font-weight: 700; font-family: Georgia, serif; transition: var(--transicion);
+}
+.btn-ficha:hover { background: var(--primario); border-color: var(--primario); color: #fff; }
+.btn-agregar { margin-top: auto; width: 100%; }
+.btn-agregar--quitar { background: var(--fondo); color: var(--primario-oscuro); border: 2px solid var(--primario); }
+.btn-agregar--quitar:hover { background: var(--alerta); }
+.btn-agregar--quitar:hover::after { content: " (quitar)"; }
+
+.tag { display: inline-block; font-size: 0.75rem; font-weight: 500; padding: 0.15rem 0.55rem; border-radius: 999px; background: #F1ECF6; color: var(--texto); }
+.tag--generales { background: #EDE6F5; }
+.tag--gobierno { background: var(--alerta); }
+.tag--conflicto { background: #F0E1F8; }
+.tag--educacion { background: #E8E1F4; }
+.tag--agricultura { background: #E6E3F8; }
+.tag--salud { background: #F6E4EE; }
+.tag--metodo { background: #fff; border: 1px solid var(--fondo-sec); color: var(--primario-oscuro); }
+.tag--ok { background: var(--exito-fondo); color: var(--exito); }
+.tag--aviso { background: var(--alerta); color: var(--aviso); }
+
+/* ---------- Carrito (pantalla 6) ---------- */
+.carrito {
+  position: sticky; top: 140px; max-height: calc(100vh - 160px); overflow-y: auto;
+  background: rgba(198, 180, 217, 0.28); border-left: 3px solid var(--fondo-sec);
+  border-radius: var(--radio-grande); padding: 1.25rem;
+}
+.carrito__titulo { font-size: 1.1rem; font-weight: 700; color: var(--primario-oscuro); }
+.carrito__grupo h4 { font-size: 0.9rem; font-weight: 600; color: var(--texto-sec); margin: 1rem 0 0.4rem; }
+.pildora {
+  display: flex; align-items: center; gap: 0.5rem; background: #fff; border-radius: 999px;
+  padding: 0.35rem 0.4rem 0.35rem 0.9rem; margin-bottom: 0.4rem; box-shadow: var(--sombra); font-size: 0.88rem;
+}
+.pildora__nombre { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pildora__aviso { color: var(--aviso); }
+.pildora__quitar {
+  border: none; background: var(--alerta); width: 1.6rem; height: 1.6rem; border-radius: 50%;
+  flex-shrink: 0; line-height: 1; font-size: 1rem; transition: var(--transicion);
+}
+.pildora__quitar:hover { background: var(--error-suave); color: #7A1414; }
+.btn-exportar {
+  width: 100%; margin-top: 1.25rem; padding: 1rem; font-size: 1.05rem; border: none; border-radius: var(--radio);
+  background: var(--primario); color: var(--texto-sobre-primario); font-weight: 700;
+  box-shadow: 0 10px 28px rgba(149, 139, 217, 0.55);
+}
+.btn-exportar:hover:not(:disabled) { background: var(--acento); color: var(--texto-sobre-primario); transform: scale(1.02); }
+.btn-exportar:active:not(:disabled) { transform: scale(0.98); }
+
+/* ---------- Ficha técnica (modal) ---------- */
+.modal-content { border-radius: var(--radio-grande); border: none; box-shadow: var(--sombra-hover); }
+.modal-header { border-bottom: 1px solid #EFE8F4; }
+.modal-footer { border-top: none; }
+.modal-title { width: 100%; }
+.ficha__titulo { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
+.ficha__titulo h3 { color: var(--primario-oscuro); font-size: 1.5rem; font-weight: 700; margin: 0 0 0.2rem; }
+.ficha__seccion { margin-bottom: 1.25rem; }
+.ficha__seccion h4 { font-size: 1rem; font-weight: 600; color: var(--texto); }
+.ficha__seccion h4 .fa, .ficha__seccion h4 svg { color: var(--primario); }
+.ficha__seccion--doble { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.ficha__sub { font-weight: 600; margin-bottom: 0.4rem; }
+.linea-tiempo { display: flex; flex-wrap: wrap; gap: 3px; }
+.lt-anio { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: middle; }
+.lt-anio--dato { background: var(--exito); }
+.lt-anio--vacio { background: #D9D5E0; }
+.leyenda { margin-top: 0.5rem; font-size: 0.85rem; color: var(--texto-sec); }
+.validacion { border-radius: var(--radio); padding: 0.8rem 1rem; margin-top: 0.75rem; }
+.validacion--ok { background: var(--exito-fondo); color: var(--exito); font-weight: 500; }
+.validacion--aviso { background: var(--alerta); color: var(--aviso); }
+.validacion h4 { color: var(--aviso); font-size: 1rem; }
+.texto-aviso { color: var(--aviso); }
+
+/* ---------- Paso 7: exportar ---------- */
+.resumen-final__texto { font-size: 1.15rem; background: #fff; border-radius: var(--radio-grande); padding: 1.5rem; box-shadow: var(--sombra); }
+.lista-final { padding: 0 1.25rem 1rem 2.5rem; }
+.exportar { background: #fff; border-radius: var(--radio-grande); padding: 1.5rem; box-shadow: var(--sombra); margin-top: 1.5rem; display: flex; flex-direction: column; gap: 1rem; align-items: flex-start; }
+.btn-formato { background: #fff; border: 2px solid var(--fondo-sec); color: var(--texto); }
+.btn-check:checked + .btn-formato, .btn-formato.active { background: var(--primario); border-color: var(--primario); color: #fff; }
+.exportar .btn-exportar { width: auto; padding: 1rem 2.25rem; }
+
+/* Notificaciones y progreso */
+.shiny-notification { border-radius: var(--radio); border: none; box-shadow: var(--sombra-hover); background: #fff; color: var(--texto); }
+.shiny-notification-warning { background: var(--alerta); color: var(--aviso); }
+.shiny-progress .progress-text { background: #fff; color: var(--texto); border-radius: var(--radio); box-shadow: var(--sombra); }
+.shiny-progress .bar { background: var(--primario); }
+
+/* ---------- Pie de página ---------- */
+.pie { text-align: center; padding: 2rem 1.5rem; color: var(--texto-sec); font-size: 0.88rem; border-top: 1px solid var(--fondo-sec); background: #fff; }
+.pie p { margin: 0.2rem 0; }
+.pie__creditos { font-weight: 600; color: var(--texto); }
+
+/* ---------- Responsivo ---------- */
+@media (max-width: 992px) {
+  .splash, .territorio, .catalogo-layout { grid-template-columns: 1fr; }
+  .grilla-alcance, .grilla-categorias { grid-template-columns: 1fr 1fr; }
+  .carrito { position: static; max-height: none; }
+}
+@media (max-width: 600px) {
+  .grilla-alcance, .grilla-categorias { grid-template-columns: 1fr; }
+  .barra__lema { display: none; }
+  .ficha__seccion--doble { grid-template-columns: 1fr; }
+}
+
+/* Respeta a quienes prefieren menos movimiento */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .var-card:hover, .cat-card:hover, .opcion-alcance:hover, .btn-primary:hover { transform: none !important; }
+}
+]---"
+escribir_archivo(css, file.path(RUTA_WWW, "styles.css"))
+```
+
+# Celda 3 — Interacciones del navegador (`www/app.js`)
+
+Un solo escuchador de clics maneja todas las tarjetas, así el servidor no crea miles de botones. También mueve el foco al título de cada paso (útil para lectores de pantalla).
+
+```{r js}
+js <- r"---[
+/* Panel Builder — interacciones del lado del navegador.
+   Un solo escuchador de clics atiende todos los botones con data-accion
+   (tarjetas, carrito, chips y pasos), así el servidor no crea cientos de inputs. */
+$(function () {
+
+  // 1. Acciones de tarjetas, carrito, chips y stepper
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-accion]');
+    if (!b || b.disabled || !window.Shiny) return;
+    Shiny.setInputValue('accion_var',
+      { accion: b.dataset.accion, id: b.dataset.id, t: Date.now() },
+      { priority: 'event' });
+  });
+
+  // 2. Tarjetas de categoría (paso 4): se marcan en el navegador y se informan al servidor
+  function enviarCategorias() {
+    var sel = Array.prototype.map.call(
+      document.querySelectorAll('.cat-card.activa'), function (x) { return x.dataset.cat; });
+    Shiny.setInputValue('categorias', sel);
+  }
+  document.addEventListener('click', function (e) {
+    var c = e.target.closest('.cat-card');
+    if (!c) return;
+    var activa = c.classList.toggle('activa');
+    c.setAttribute('aria-pressed', activa ? 'true' : 'false');
+    enviarCategorias();
+  });
+
+  // 3. Habilitar / deshabilitar botones desde el servidor
+  Shiny.addCustomMessageHandler('habilitar', function (m) {
+    var el = document.getElementById(m.id);
+    if (!el) return;
+    el.disabled = !m.on;
+    el.setAttribute('aria-disabled', m.on ? 'false' : 'true');
+  });
+
+  // 4. Al cambiar de paso: subir al inicio, recalcular tamaño del mapa y mover el foco al título
+  $(document).on('shiny:value', function (e) {
+    if (e.name !== 'paso') return;
+    setTimeout(function () {
+      window.scrollTo({ top: 0 });
+      window.dispatchEvent(new Event('resize'));
+      var t = document.querySelector('.paso[data-paso="' + e.value + '"] h1, .paso[data-paso="' + e.value + '"] h2');
+      if (t) t.focus({ preventScroll: true });
+    }, 120);
+  });
+});
+]---"
+escribir_archivo(js, file.path(RUTA_WWW, "app.js"))
+```
+
+# Celda 4 — La aplicación (`app.R`)
+
+Contiene: carga liviana de datos (diccionario, universo y mapas), carga diferida de la cobertura y de los paneles, el asistente de 7 pantallas, el motor de validaciones y la exportación.
+
+```{r app}
+app <- r"---[
+# =============================================================================
+# Panel Builder — Constructor de Paneles Socioeconómicos del CEDE
+# Archivo generado por el Notebook 2. Para cambiar la app, edita el notebook
+# y vuelve a ejecutarlo (así el código fuente queda en un solo lugar).
+# Créditos: Dorcas Saray Caicedo Mosquera - Economista
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(shiny)
+  library(bslib)
+  library(shinyWidgets)
+  library(leaflet)
+  library(sf)
+  library(dplyr)
+})
+
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
+
+# -----------------------------------------------------------------------------
+# 1. Datos que se cargan al iniciar (livianos). Los paneles pesados (parquet)
+#    solo se leen al exportar (lazy loading).
+# -----------------------------------------------------------------------------
+RUTA_DATA <- "data"
+archivos_requeridos <- c("diccionario_maestro.rds", "universo_geografico.rds",
+                         "mapa_departamentos.rds", "mapa_municipios.rds",
+                         "cobertura_var_mpio.parquet")
+faltan <- archivos_requeridos[!file.exists(file.path(RUTA_DATA, archivos_requeridos))]
+if (length(faltan)) {
+  stop("Faltan archivos en la carpeta 'data': ", paste(faltan, collapse = ", "),
+       ". Ejecuta primero el Notebook 1.", call. = FALSE)
+}
+
+DICC        <- readRDS(file.path(RUTA_DATA, "diccionario_maestro.rds"))
+UNIVERSO    <- readRDS(file.path(RUTA_DATA, "universo_geografico.rds"))
+MAPA_DEPTOS <- readRDS(file.path(RUTA_DATA, "mapa_departamentos.rds"))
+MAPA_MPIOS  <- readRDS(file.path(RUTA_DATA, "mapa_municipios.rds"))
+
+DEPTOS <- UNIVERSO |>
+  group_by(coddepto) |>
+  summarise(depto = first(depto), .groups = "drop") |>
+  arrange(depto)
+NOMBRE_DEPTO <- setNames(DEPTOS$depto, DEPTOS$coddepto)
+NOMBRE_MPIO  <- setNames(UNIVERSO$municipio, UNIVERSO$codmpio)
+
+CATEGORIAS <- data.frame(
+  panel  = c("generales", "gobierno", "conflicto", "educacion", "agricultura", "salud"),
+  nombre = c("Características generales", "Fiscal y buen gobierno", "Conflicto y violencia",
+             "Educación", "Agricultura y tierra", "Salud y servicios públicos"),
+  icono  = c("city", "landmark", "dove", "graduation-cap", "seedling", "hospital"),
+  resumen = c("Población, pobreza, geografía y economía municipal",
+              "Ingresos, gastos, regalías y desempeño de las alcaldías",
+              "Homicidios, víctimas, desplazamiento y minas antipersonal",
+              "Matrícula, docentes, pruebas Saber 11 y educación superior",
+              "Área sembrada, producción, rendimiento y crédito agropecuario",
+              "Afiliación, estadísticas vitales y servicios públicos"),
+  stringsAsFactors = FALSE
+)
+NOMBRE_CAT <- setNames(CATEGORIAS$nombre, CATEGORIAS$panel)
+
+NIVELES <- c(nacional = "Nacional", departamental = "Departamental", municipal = "Municipal")
+PASOS   <- data.frame(n = c(1, 2, 3, 4, 5, 7),
+                      etiqueta = c("Alcance", "Territorio", "Periodo", "Categorías", "Variables", "Exportar"))
+
+a_ascii <- function(x) tolower(stringi::stri_trans_general(x, "Latin-ASCII"))
+
+# Cómo se agrega cada variable en los niveles Nacional y Departamental.
+#   suma            -> conteos, hectáreas, toneladas, pesos, dicótomas (= nº de municipios con 1)
+#   suma_sin_unidad -> el PDF no indica unidad: se suma con advertencia (decisión de la autora)
+#   ponderado       -> tasas, porcentajes, índices, rendimientos: promedio ponderado por población
+#   no_agregable    -> categóricas: solo disponibles en el nivel Municipal
+UNIDADES_PONDERADAS <- c("Porcentaje", "Tasa", "Índice / puntaje", "Toneladas por hectárea",
+                         "Cobertura (ver descripción)", "Kilómetros", "Metros")
+DICC$metodo <- with(DICC, ifelse(tipo_dato != "Numérica" | unidad_medida == "Categórica", "no_agregable",
+                          ifelse(unidad_medida %in% UNIDADES_PONDERADAS, "ponderado",
+                          ifelse(unidad_medida %in% c("", "No especificada en el diccionario"), "suma_sin_unidad", "suma"))))
+METODO_TEXTO <- c(
+  suma            = "Suma de los municipios",
+  suma_sin_unidad = "Suma de los municipios (el diccionario no indica la unidad: verifica que sea un conteo)",
+  ponderado       = "Promedio ponderado por la población total (pobl_tot) de cada municipio",
+  no_agregable    = "No se puede sumar ni promediar: solo disponible en el nivel Municipal"
+)
+VARIABLE_PESO <- "pobl_tot"   # población total del panel de Características Generales
+
+# Catálogo visible: sin identificadores y sin variables totalmente vacías.
+CATALOGO <- DICC |>
+  filter(!es_identificador, n_observaciones > 0) |>
+  mutate(
+    texto_busqueda = a_ascii(paste(variable_amigable, variable_tecnica, etiquetas_busqueda)),
+    unidad_corta   = ifelse(unidad_medida %in% c("", "No especificada en el diccionario"),
+                            "Unidad no especificada", unidad_medida),
+    tipo_mostrar   = ifelse(tipo_dato == "Numérica", "Numérica", "Categórica")
+  )
+CONTEO_CAT <- table(factor(CATALOGO$panel_origen, levels = CATEGORIAS$panel))
+
+# -----------------------------------------------------------------------------
+# 2. Cobertura variable x municipio: se carga una sola vez, al primer uso,
+#    y se comparte entre sesiones.
+# -----------------------------------------------------------------------------
+.cache <- new.env()
+cobertura <- function() {
+  if (is.null(.cache$cob)) {
+    cob <- as.data.frame(arrow::read_parquet(file.path(RUTA_DATA, "cobertura_var_mpio.parquet")))
+    .cache$cob     <- cob
+    .cache$por_id  <- split(seq_len(nrow(cob)), cob$id_unico)
+    .cache$rango   <- data.frame(
+      codmpio  = names(tapply(cob$anio_min, cob$codmpio, min)),
+      anio_min = as.integer(tapply(cob$anio_min, cob$codmpio, min)),
+      anio_max = as.integer(tapply(cob$anio_max, cob$codmpio, max))
+    )
+  }
+  .cache$cob
+}
+filas_variable <- function(id) { cobertura(); .cache$cob[.cache$por_id[[id]] %||% integer(0), ] }
+rango_municipios <- function() { cobertura(); .cache$rango }
+
+# Estado de cobertura de TODAS las variables para un territorio y un periodo.
+# completa: todos los municipios tienen datos en todos los años del periodo.
+calcular_cobertura <- function(S, a, b) {
+  cob <- cobertura()
+  sub <- cob[cob$codmpio %in% S, c("id_unico", "anio_min", "anio_max", "anios_faltantes")]
+  con_datos <- sub$anio_min <= b & sub$anio_max >= a
+  completo  <- sub$anio_min <= a & sub$anio_max >= b
+  con_hueco <- which(completo & sub$anios_faltantes != "")
+  if (length(con_hueco)) {
+    completo[con_hueco] <- !vapply(strsplit(sub$anios_faltantes[con_hueco], ", ", fixed = TRUE),
+                                   function(f) any(as.integer(f) >= a & as.integer(f) <= b), logical(1))
+  }
+  n_datos <- rowsum(as.integer(con_datos), sub$id_unico)
+  n_comp  <- rowsum(as.integer(completo), sub$id_unico)
+  res <- data.frame(id_unico = CATALOGO$id_unico)
+  res$n_datos     <- as.integer(n_datos[match(res$id_unico, rownames(n_datos))])
+  res$n_completos <- as.integer(n_comp[match(res$id_unico, rownames(n_comp))])
+  res$n_datos[is.na(res$n_datos)] <- 0L
+  res$n_completos[is.na(res$n_completos)] <- 0L
+  res$estado <- ifelse(res$n_completos >= length(S), "completa",
+                       ifelse(res$n_datos == 0, "sin_datos", "parcial"))
+  res
+}
+
+# Detalle exacto de una variable: años y municipios que quedarían vacíos (NA).
+detalle_cobertura <- function(id, S, a, b) {
+  f <- filas_variable(id)
+  f <- f[f$codmpio %in% S, ]
+  falt <- strsplit(f$anios_faltantes, ", ", fixed = TRUE)
+  anios <- seq(a, b)
+  hay_dato <- vapply(anios, function(y) {
+    ok <- f$anio_min <= y & f$anio_max >= y
+    if (!any(ok)) return(FALSE)
+    sin_hueco <- ok & f$anios_faltantes == ""
+    if (any(sin_hueco)) return(TRUE)
+    any(!vapply(falt[which(ok)], function(v) as.character(y) %in% v, logical(1)))
+  }, logical(1))
+  completo <- f$anio_min <= a & f$anio_max >= b &
+    vapply(falt, function(v) !any(as.integer(v) >= a & as.integer(v) <= b), logical(1))
+  con_datos <- f$codmpio[f$anio_min <= b & f$anio_max >= a]
+  list(
+    anios = anios, hay_dato = hay_dato,
+    anios_vacios = anios[!hay_dato],
+    mpios_sin_datos = setdiff(S, con_datos),
+    mpios_incompletos = setdiff(intersect(S, con_datos), f$codmpio[completo]),
+    completa = length(S) > 0 && all(S %in% f$codmpio[completo])
+  )
+}
+
+# -----------------------------------------------------------------------------
+# 3. Utilidades de texto
+# -----------------------------------------------------------------------------
+fmt_num <- function(x) formatC(x, big.mark = ".", decimal.mark = ",", format = "d")
+fmt_pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1, decimal.mark = ","), " %")
+esc     <- function(x) htmltools::htmlEscape(x, attribute = TRUE)
+plural  <- function(n, singular, plural) if (n == 1) singular else plural
+
+compactar_anios <- function(v) {
+  v <- sort(unique(as.integer(v)))
+  if (!length(v)) return("")
+  g <- cumsum(c(1, diff(v) != 1))
+  paste(vapply(split(v, g), function(r) {
+    if (length(r) == 1) as.character(r) else paste0(r[1], "–", r[length(r)])
+  }, character(1)), collapse = ", ")
+}
+
+# Municipios de los departamentos elegidos, agrupados por departamento (para la lista).
+opciones_mpios <- function(deptos) {
+  u <- UNIVERSO[UNIVERSO$coddepto %in% deptos, ]
+  if (!nrow(u)) return(list())
+  u <- u[order(u$depto, u$municipio), ]
+  lapply(split(setNames(u$codmpio, u$municipio), u$depto), as.list)
+}
+
+lista_nombres <- function(cods, max = 3) {
+  n <- unname(NOMBRE_MPIO[cods]); n[is.na(n)] <- cods[is.na(n)]
+  if (length(n) <= max) return(paste(n, collapse = ", "))
+  paste0(paste(head(n, max), collapse = ", "), " y ", fmt_num(length(n) - max), " más")
+}
+
+frase_categorias <- function(paneles) {
+  n <- unname(NOMBRE_CAT[paneles])
+  if (length(n) <= 1) return(n)
+  paste(paste(head(n, -1), collapse = ", "), "y", tail(n, 1))
+}
+
+# Tarjeta de variable como HTML (vectorizado: rápido con cientos de tarjetas).
+tarjetas_html <- function(df, carrito, agregado = FALSE) {
+  if (!nrow(df)) return("")
+  tag_metodo <- if (!agregado) "" else ifelse(df$metodo == "ponderado",
+      '<span class="tag tag--metodo" title="Promedio ponderado por población">Promedio ponderado</span>',
+    ifelse(df$metodo == "suma_sin_unidad",
+      '<span class="tag tag--aviso" title="El diccionario no indica la unidad: verifica que sea un conteo antes de usar el total">Suma (unidad sin confirmar)</span>',
+      '<span class="tag tag--metodo" title="Se suman los municipios">Suma</span>'))
+  en_panel <- df$id_unico %in% carrito
+  badge <- ifelse(df$estado == "completa",
+                  '<span class="tag tag--ok">Cobertura completa</span>',
+                  '<span class="tag tag--aviso" title="Parte de tu selección quedará con valores vacíos (NA)">Cobertura parcial</span>')
+  paste0(
+    '<article class="var-card', ifelse(en_panel, " var-card--en-panel", ""), '" aria-labelledby="t-', df$id_unico, '">',
+      '<div class="var-card__cabecera">',
+        '<h4 class="var-card__titulo" id="t-', df$id_unico, '">', esc(df$variable_amigable), '</h4>',
+        '<button type="button" class="btn-ficha" data-accion="ficha" data-id="', df$id_unico,
+        '" title="Ver ficha técnica" aria-label="Ver ficha técnica de ', esc(df$variable_amigable), '">i</button>',
+      '</div>',
+      '<code class="var-card__tecnico">', esc(df$variable_tecnica), '</code>',
+      '<div class="var-card__tags">',
+        '<span class="tag tag--', df$panel_origen, '">', esc(NOMBRE_CAT[df$panel_origen]), '</span>',
+        '<span class="tag">', df$tipo_mostrar, '</span>',
+        '<span class="tag">', esc(df$unidad_corta), '</span>', tag_metodo, badge,
+      '</div>',
+      '<button type="button" class="btn btn-agregar', ifelse(en_panel, " btn-agregar--quitar", " btn-primary"),
+      '" data-accion="agregar" data-id="', df$id_unico, '" aria-pressed="', tolower(en_panel),
+      '" title="', ifelse(en_panel, "Clic para quitarla de tu panel", "Agregar esta variable a tu panel"), '">',
+      ifelse(en_panel, "✓ En tu panel", "+ Agregar al panel"), '</button>',
+    '</article>', collapse = "")
+}
+
+# -----------------------------------------------------------------------------
+# 4. Construcción del panel exportado (lazy loading + joins)
+# -----------------------------------------------------------------------------
+construir_panel <- function(ids, S, a, b, progreso = function(...) NULL) {
+  vars <- DICC[match(ids, DICC$id_unico), ]
+  llaves <- c("codmpio", "coddepto", "departamento", "municipio", "ano")
+  repetidas <- vars$variable_tecnica[duplicated(vars$variable_tecnica)]
+  vars$columna <- ifelse(vars$variable_tecnica %in% c(repetidas, llaves),
+                         paste0(vars$variable_tecnica, "__", vars$panel_origen), vars$variable_tecnica)
+
+  # Esqueleto: todas las combinaciones municipio x año seleccionadas
+  esqueleto <- UNIVERSO |>
+    filter(codmpio %in% S) |>
+    transmute(codmpio, coddepto, departamento = depto, municipio) |>
+    cross_join(data.frame(ano = seq.int(a, b))) |>
+    arrange(codmpio, ano)
+
+  paneles <- unique(vars$panel_origen)
+  for (i in seq_along(paneles)) {
+    p <- paneles[i]
+    v <- vars[vars$panel_origen == p, ]
+    progreso(i / (length(paneles) + 1), paste("Leyendo", NOMBRE_CAT[p]))
+    datos <- as.data.frame(arrow::read_parquet(file.path(RUTA_DATA, "paneles", paste0(p, ".parquet")),
+                                               col_select = c("codmpio", "ano", v$variable_tecnica)))
+    # Solo llaves + variables pedidas (evita columnas duplicadas como coddepto en el join)
+    datos <- datos[datos$codmpio %in% S & datos$ano >= a & datos$ano <= b,
+                   c("codmpio", "ano", v$variable_tecnica), drop = FALSE]
+    names(datos)[match(v$variable_tecnica, names(datos))] <- v$columna
+    esqueleto <- left_join(esqueleto, datos, by = c("codmpio", "ano"))
+  }
+  esqueleto <- esqueleto[, c(llaves, vars$columna)]
+  list(datos = esqueleto, vars = vars, notas = character(0))
+}
+
+# Población de cada municipio para cada año pedido. Si un año no tiene dato
+# (antes de 1993 o después de 2023), se usa el año más cercano disponible.
+pesos_poblacion <- function(S, anios) {
+  pob <- as.data.frame(arrow::read_parquet(file.path(RUTA_DATA, "paneles", "generales.parquet"),
+                                           col_select = c("codmpio", "ano", VARIABLE_PESO)))
+  pob <- pob[pob$codmpio %in% S & !is.na(pob[[VARIABLE_PESO]]), c("codmpio", "ano", VARIABLE_PESO)]
+  por_mpio <- split(pob, pob$codmpio)
+  res <- expand.grid(codmpio = S, ano = anios, stringsAsFactors = FALSE)
+  res$peso <- NA_real_; res$imputado <- FALSE
+  for (m in names(por_mpio)) {
+    f <- por_mpio[[m]]; filas <- which(res$codmpio == m)
+    cercano <- vapply(res$ano[filas], function(y) which.min(abs(f$ano - y)), integer(1))
+    res$peso[filas] <- f[[VARIABLE_PESO]][cercano]
+    res$imputado[filas] <- f$ano[cercano] != res$ano[filas]
+  }
+  res
+}
+
+# Agrega el panel municipal a Nacional (por año) o Departamental (por departamento y año).
+agregar_panel <- function(res, nivel) {
+  datos <- res$datos; vars <- res$vars
+  vars_ok <- vars[vars$metodo != "no_agregable", ]
+  claves <- if (nivel == "nacional") "ano" else c("coddepto", "departamento", "ano")
+  notas <- character(0)
+
+  if (any(vars_ok$metodo == "ponderado")) {
+    pw <- pesos_poblacion(unique(datos$codmpio), sort(unique(datos$ano)))
+    datos$.peso <- pw$peso[match(paste(datos$codmpio, datos$ano), paste(pw$codmpio, pw$ano))]
+    if (any(pw$imputado)) notas <- c(notas, "Para años sin dato de población se usó la población del año más cercano disponible de cada municipio.")
+  } else {
+    datos$.peso <- NA_real_
+  }
+
+  clave <- do.call(paste, c(datos[claves], sep = "\r"))
+  grupo <- match(clave, unique(clave))
+  salida <- datos[!duplicated(grupo), claves, drop = FALSE]
+  salida$n_municipios_territorio <- as.integer(rowsum(rep(1L, nrow(datos)), grupo))
+
+  for (i in seq_len(nrow(vars_ok))) {
+    col <- vars_ok$columna[i]; x <- suppressWarnings(as.numeric(datos[[col]]))
+    ok <- !is.na(x)
+    n  <- as.integer(rowsum(as.integer(ok), grupo))
+    if (vars_ok$metodo[i] == "ponderado") {
+      okw <- ok & !is.na(datos$.peso) & datos$.peso > 0
+      num <- rowsum(ifelse(okw, x * datos$.peso, 0), grupo)
+      den <- rowsum(ifelse(okw, datos$.peso, 0), grupo)
+      valor <- ifelse(den > 0, num / den, NA_real_)
+    } else {
+      suma  <- rowsum(ifelse(ok, x, 0), grupo)
+      valor <- ifelse(n > 0, suma, NA_real_)
+    }
+    salida[[col]] <- as.numeric(valor)
+    salida[[paste0(col, "__n_mpios")]] <- n
+  }
+  salida <- salida[order(salida[[claves[1]]], salida$ano), , drop = FALSE]
+  rownames(salida) <- NULL
+
+  excluidas <- vars$variable_amigable[vars$metodo == "no_agregable"]
+  if (length(excluidas)) notas <- c(notas, paste("No se incluyeron por ser categóricas:", paste(excluidas, collapse = "; ")))
+  list(datos = salida, vars = vars_ok, notas = notas)
+}
+
+diccionario_export <- function(vars, nivel = "municipal") {
+  agregado <- nivel != "municipal"
+  data.frame(
+    columna            = vars$columna,
+    nombre_amigable    = vars$variable_amigable,
+    descripcion        = vars$descripcion_larga,
+    unidad_medida      = vars$unidad_medida,
+    fuente             = vars$fuente,
+    categoria          = unname(NOMBRE_CAT[vars$panel_origen]),
+    variable_tecnica_original = vars$variable_tecnica,
+    disponibilidad_nacional   = paste(vars$anio_inicio, "-", vars$anio_fin),
+    metodo_agregacion  = if (agregado) unname(METODO_TEXTO[vars$metodo]) else "Sin agregar (dato municipal)",
+    columna_cobertura  = if (agregado) paste0(vars$columna, "__n_mpios") else "",
+    stringsAsFactors = FALSE
+  )
+}
+
+# -----------------------------------------------------------------------------
+# 5. Interfaz
+# -----------------------------------------------------------------------------
+boton_alcance <- function(id, icono, titulo, texto) {
+  tags$button(id = id, type = "button", class = "btn action-button opcion-alcance",
+              icon(icono, class = "opcion-alcance__icono"),
+              span(class = "opcion-alcance__titulo", titulo),
+              span(class = "opcion-alcance__texto", texto))
+}
+
+tarjeta_categoria <- function(fila, n) {
+  tags$button(
+    type = "button", class = "cat-card", `data-cat` = fila$panel, `aria-pressed` = "false",
+    span(class = "cat-card__check", `aria-hidden` = "true", icon("check")),
+    icon(fila$icono, class = "cat-card__icono"),
+    span(class = "cat-card__titulo", fila$nombre),
+    span(class = "cat-card__texto", fila$resumen),
+    span(class = "cat-card__conteo", paste(fmt_num(n), "variables"))
+  )
+}
+
+acordeon_categoria <- function(fila) {
+  conditionalPanel(
+    condition = sprintf("input.categorias && input.categorias.indexOf('%s') > -1", fila$panel),
+    tags$details(
+      class = "acordeon", open = NA,
+      tags$summary(icon(fila$icono), textOutput(paste0("titulo_", fila$panel), inline = TRUE)),
+      uiOutput(paste0("tarjetas_", fila$panel), class = "grilla-tarjetas")
+    )
+  )
+}
+
+# Cuadrícula decorativa del inicio: representa un panel municipio x año.
+celdas_splash <- local({
+  set.seed(1122)
+  colores <- c("var(--primario)", "var(--acento)", "var(--apoyo)", "var(--alerta)", "var(--fondo-sec)")
+  n <- 16 * 9
+  lapply(seq_len(n), function(i) {
+    span(class = "splash-celda",
+         style = sprintf("--d:%dms;--c:%s", sample(0:1400, 1), sample(colores, 1, prob = c(.3, .2, .2, .15, .15))))
+  })
+})
+
+ui <- page_fluid(
+  lang = "es",
+  title = "Panel Builder",
+  theme = bs_theme(version = 5, bg = "#FDF2EF", fg = "#2E2A3D", primary = "#958BD9",
+                   secondary = "#C6B4D9", success = "#2E7D5B", warning = "#B45309",
+                   base_font = font_collection("Inter", "Segoe UI", "system-ui", "sans-serif"),
+                   heading_font = font_collection("Poppins", "Segoe UI", "system-ui", "sans-serif")),
+  tags$head(
+    tags$link(rel = "stylesheet", href = "styles.css"),
+    tags$script(src = "app.js")
+  ),
+  a(href = "#contenido", class = "saltar-enlace", "Saltar al contenido"),
+
+  # ---- Barra superior ----
+  tags$header(
+    class = "barra",
+    span(class = "barra__marca", "Panel Builder"),
+    span(class = "barra__lema", "Datos oficiales del Panel Municipal del CEDE"),
+    actionLink("reiniciar", "Empezar de nuevo", class = "barra__reiniciar")
+  ),
+  conditionalPanel("output.paso >= 1", uiOutput("stepper")),
+
+  tags$main(
+    id = "contenido",
+
+    # ---- Paso 0: bienvenida ----
+    conditionalPanel(
+      "output.paso == 0", class = "paso splash", `data-paso` = "0",
+      div(class = "splash__texto",
+          h1(class = "splash__titulo", tabindex = "-1", "Panel Builder"),
+          p(class = "splash__subtitulo", "Constructor de Paneles Socioeconómicos del CEDE"),
+          p(class = "splash__mensaje",
+            "Bienvenido/a. Construye tu panel de datos de manera intuitiva, seleccionando el territorio, ",
+            "los años y las variables exactas que necesitas para tu análisis. Esta herramienta trabaja ",
+            "exclusivamente con datos del CEDE."),
+          actionButton("comenzar", "Comenzar a construir", class = "btn-primary btn-grande")),
+      div(class = "splash__grafico", `aria-hidden` = "true",
+          div(class = "splash-grilla", celdas_splash),
+          p(class = "splash__pie",
+            sprintf("%s municipios, %s variables en 6 bases temáticas",
+                    fmt_num(nrow(UNIVERSO)), fmt_num(nrow(CATALOGO)))))
+    ),
+
+    # ---- Paso 1: alcance ----
+    conditionalPanel(
+      "output.paso == 1", class = "paso", `data-paso` = "1",
+      h2(tabindex = "-1", "¿A qué nivel quieres analizar?"),
+      p(class = "paso__ayuda", "En Nacional y Departamental los municipios se agregan: se suman los conteos, hectáreas, toneladas y pesos, y las tasas, porcentajes e índices se promedian ponderando por población."),
+      div(class = "grilla-alcance",
+          boton_alcance("nivel_nacional", "flag", "Nacional", "Un total del país por año"),
+          boton_alcance("nivel_departamental", "map", "Departamental", "Un total por departamento y año"),
+          boton_alcance("nivel_municipal", "map-pin", "Municipal", "El dato de cada municipio por año"))
+    ),
+
+    # ---- Paso 2: territorio ----
+    conditionalPanel(
+      "output.paso == 2", class = "paso", `data-paso` = "2",
+      h2(tabindex = "-1", textOutput("titulo_territorio", inline = TRUE)),
+      p(class = "paso__ayuda", textOutput("ayuda_territorio", inline = TRUE)),
+      div(class = "territorio",
+          div(class = "territorio__mapa", leafletOutput("mapa", height = "560px")),
+          div(class = "territorio__panel", uiOutput("panel_territorio"))),
+      div(class = "navegacion",
+          actionButton("atras_2", "Atrás", class = "btn-secundario"),
+          div(class = "navegacion__derecha",
+              span(class = "navegacion__pista", textOutput("pista_2", inline = TRUE)),
+              actionButton("continuar_2", "Continuar a selección de años", class = "btn-primary")))
+    ),
+
+    # ---- Paso 3: periodo ----
+    conditionalPanel(
+      "output.paso == 3", class = "paso paso--centrado", `data-paso` = "3",
+      h2(tabindex = "-1", "Define tu periodo de análisis"),
+      p(class = "periodo__rango", `aria-live` = "polite", textOutput("texto_anios", inline = TRUE)),
+      div(class = "periodo__slider",
+          sliderInput("anios", label = "Años del panel", min = 1990, max = 2024,
+                      value = c(1990, 2024), step = 1, sep = "", ticks = FALSE, width = "100%")),
+      p(class = "paso__ayuda", textOutput("ayuda_anios", inline = TRUE)),
+      div(class = "navegacion",
+          actionButton("atras_3", "Atrás", class = "btn-secundario"),
+          actionButton("continuar_3", "Continuar a categorías", class = "btn-primary"))
+    ),
+
+    # ---- Paso 4: categorías ----
+    conditionalPanel(
+      "output.paso == 4", class = "paso", `data-paso` = "4",
+      h2(tabindex = "-1", "¿Qué temas necesitas?"),
+      p(class = "paso__ayuda", "Puedes elegir varias categorías para construir un panel multitemático."),
+      div(class = "grilla-categorias", role = "group", `aria-label` = "Categorías temáticas",
+          lapply(seq_len(nrow(CATEGORIAS)), function(i) tarjeta_categoria(CATEGORIAS[i, ], CONTEO_CAT[[i]]))),
+      p(class = "contador", `aria-live` = "polite", textOutput("contador_categorias", inline = TRUE)),
+      div(class = "navegacion",
+          actionButton("atras_4", "Atrás", class = "btn-secundario"),
+          actionButton("continuar_4", "Ver variables disponibles", class = "btn-primary"))
+    ),
+
+    # ---- Paso 5: catálogo + carrito (pantallas 5 y 6) ----
+    conditionalPanel(
+      "output.paso == 5", class = "paso", `data-paso` = "5",
+      div(class = "catalogo-layout",
+          div(class = "catalogo",
+              h2(tabindex = "-1", "Elige tus variables"),
+              div(class = "catalogo__herramientas",
+                  div(class = "buscador",
+                      icon("magnifying-glass", class = "buscador__icono"),
+                      textInput("busqueda", label = NULL, width = "100%",
+                                placeholder = "Busca por nombre, tema o palabra clave (ej. mortalidad, docentes, acueducto)")),
+                  div(class = "modo-estricto",
+                      materialSwitch("modo_estricto", status = "primary", right = TRUE, value = FALSE,
+                                     label = "Modo estricto: mostrar solo variables 100 % compatibles"))),
+              p(class = "catalogo__resumen", `aria-live` = "polite", textOutput("resumen_catalogo", inline = TRUE)),
+              lapply(seq_len(nrow(CATEGORIAS)), function(i) acordeon_categoria(CATEGORIAS[i, ])),
+              div(class = "navegacion", actionButton("atras_5", "Cambiar categorías", class = "btn-secundario"))),
+          tags$aside(class = "carrito", `aria-label` = "Mi panel", uiOutput("carrito")))
+    ),
+
+    # ---- Paso 7: revisión y exportación ----
+    conditionalPanel(
+      "output.paso == 7", class = "paso paso--angosto", `data-paso` = "7",
+      h2(tabindex = "-1", "Revisa y exporta tu panel"),
+      uiOutput("resumen_final"),
+      div(class = "exportar",
+          radioGroupButtons("formato", label = "Formato de descarga",
+                            choices = c("Excel (.xlsx)" = "xlsx", "CSV" = "csv"),
+                            selected = "xlsx", status = "formato"),
+          downloadButton("descargar", "Generar y descargar panel", class = "btn-primary btn-exportar"),
+          conditionalPanel("input.formato == 'csv'",
+                           downloadButton("descargar_dicc", "Descargar diccionario (CSV)", class = "btn-secundario"),
+                           p(class = "paso__ayuda", "En Excel el diccionario va en una hoja aparte. En CSV se descarga como archivo separado."))),
+      div(class = "navegacion", actionButton("atras_7", "Volver al catálogo", class = "btn-secundario"))
+    )
+  ),
+
+  tags$footer(
+    class = "pie",
+    p("Panel Builder trabaja exclusivamente con datos oficiales del Panel Municipal del CEDE ",
+      "(Centro de Estudios sobre Desarrollo Económico, Universidad de los Andes)."),
+    p(class = "pie__creditos", "Dorcas Saray Caicedo Mosquera - Economista")
+  )
+)
+
+# -----------------------------------------------------------------------------
+# 6. Servidor
+# -----------------------------------------------------------------------------
+server <- function(input, output, session) {
+
+  paso <- reactiveVal(0L)
+  output$paso <- reactive(paso())
+  outputOptions(output, "paso", suspendWhenHidden = FALSE)
+
+  rv <- reactiveValues(nivel = NULL, deptos = character(0), mpios = character(0),
+                       carrito = character(0), pendiente = NULL, ficha = NULL,
+                       limites = list(), max_paso = 0L, firma = NULL)
+
+  ir_a <- function(n) { paso(as.integer(n)); rv$max_paso <- max(isolate(rv$max_paso), as.integer(n)) }
+  habilitar <- function(id, on) session$sendCustomMessage("habilitar", list(id = id, on = isTRUE(on)))
+
+  territorio <- reactive({
+    switch(rv$nivel %||% "nacional",
+           nacional      = UNIVERSO$codmpio,
+           departamental = UNIVERSO$codmpio[UNIVERSO$coddepto %in% rv$deptos],
+           municipal     = rv$mpios)
+  })
+  anios <- reactive(as.integer(input$anios))
+
+  # ---- Navegación general ----
+  observeEvent(input$comenzar, ir_a(1))
+  observeEvent(input$atras_2, ir_a(1))
+  observeEvent(input$atras_3, ir_a(if (identical(rv$nivel, "nacional")) 1 else 2))
+  observeEvent(input$atras_4, ir_a(3))
+  observeEvent(input$atras_5, ir_a(4))
+  observeEvent(input$atras_7, ir_a(5))
+  observeEvent(input$continuar_2, { req(length(territorio()) > 0); ir_a(3) })
+  observeEvent(input$continuar_3, ir_a(4))
+  observeEvent(input$continuar_4, { req(length(input$categorias) > 0); ir_a(5) })
+
+  observeEvent(input$reiniciar, {
+    showModal(modalDialog(
+      title = "¿Empezar de nuevo?", easyClose = TRUE,
+      "Se borrarán el territorio, el periodo y las variables que elegiste.",
+      footer = tagList(modalButton("Cancelar"),
+                       actionButton("confirmar_reinicio", "Sí, empezar de nuevo", class = "btn-primary"))))
+  })
+  observeEvent(input$confirmar_reinicio, session$reload())
+
+  output$stepper <- renderUI({
+    actual <- paso(); alcanzado <- rv$max_paso
+    tags$nav(class = "stepper", `aria-label` = "Pasos del asistente",
+      tags$ol(lapply(seq_len(nrow(PASOS)), function(i) {
+        n <- PASOS$n[i]
+        omitido <- n == 2 && identical(rv$nivel, "nacional")
+        estado <- if (n == actual) "actual" else if (n < actual || n <= alcanzado) "hecho" else "pendiente"
+        tags$li(class = paste0("stepper__item stepper__item--", estado, if (omitido) " stepper__item--omitido"),
+          tags$button(type = "button", class = "stepper__boton", `data-accion` = "ir_paso", `data-id` = n,
+                      disabled = if (n > alcanzado || omitido) NA else NULL,
+                      `aria-current` = if (n == actual) "step" else NULL,
+                      span(class = "stepper__numero", i),
+                      span(class = "stepper__etiqueta", if (omitido) "Todo el país" else PASOS$etiqueta[i])))
+      })))
+  })
+
+  # ---- Paso 1: alcance ----
+  elegir_nivel <- function(nivel) {
+    if (!identical(rv$nivel, nivel)) { rv$deptos <- character(0); rv$mpios <- character(0) }
+    rv$nivel <- nivel
+    if (nivel == "nacional") ir_a(3) else ir_a(2)
+  }
+  observeEvent(input$nivel_nacional, elegir_nivel("nacional"))
+  observeEvent(input$nivel_departamental, elegir_nivel("departamental"))
+  observeEvent(input$nivel_municipal, elegir_nivel("municipal"))
+
+  # ---- Paso 2: territorio ----
+  output$titulo_territorio <- renderText({
+    if (identical(rv$nivel, "municipal")) "Elige los municipios" else "Elige los departamentos"
+  })
+  output$ayuda_territorio <- renderText({
+    if (identical(rv$nivel, "municipal")) {
+      "Haz clic en un departamento del mapa para ver sus municipios y luego marca los que necesitas. También puedes elegirlos desde las listas."
+    } else {
+      "Haz clic en los departamentos del mapa para seleccionarlos o quitarlos. También puedes elegirlos desde la lista."
+    }
+  })
+
+  output$panel_territorio <- renderUI({
+    req(rv$nivel %in% c("departamental", "municipal"))
+    deptos_ui <- tagList(
+      pickerInput("sel_deptos", "Departamentos", choices = setNames(DEPTOS$coddepto, DEPTOS$depto),
+                  selected = isolate(rv$deptos), multiple = TRUE, width = "100%",
+                  options = pickerOptions(liveSearch = TRUE, noneSelectedText = "Ningún departamento seleccionado",
+                                          selectedTextFormat = "count > 2", countSelectedText = "{0} departamentos",
+                                          liveSearchPlaceholder = "Buscar departamento")),
+      div(class = "botones-rapidos",
+          actionButton("todos_deptos", "Seleccionar todos los departamentos", class = "btn-secundario btn-sm"),
+          actionButton("limpiar_territorio", "Limpiar selección", class = "btn-texto btn-sm")))
+    if (identical(rv$nivel, "municipal")) {
+      tagList(deptos_ui,
+        pickerInput("sel_mpios", "Municipios", choices = opciones_mpios(isolate(rv$deptos)),
+                    selected = isolate(rv$mpios), multiple = TRUE, width = "100%",
+                    options = pickerOptions(liveSearch = TRUE, actionsBox = TRUE, selectAllText = "Todos",
+                                            deselectAllText = "Ninguno", noneSelectedText = "Elige primero un departamento",
+                                            selectedTextFormat = "count > 2", countSelectedText = "{0} municipios",
+                                            liveSearchPlaceholder = "Buscar municipio")),
+        div(class = "botones-rapidos",
+            actionButton("todos_mpios_deptos", "Todos los municipios de estos departamentos", class = "btn-secundario btn-sm"),
+            actionButton("todos_mpios_pais", "Todos los municipios del país", class = "btn-secundario btn-sm")),
+        uiOutput("chips_territorio"))
+    } else {
+      tagList(deptos_ui, uiOutput("chips_territorio"))
+    }
+  })
+
+  # Sincronización lista <-> estado (sin bucles: solo se actualiza si cambia el conjunto)
+  observeEvent(input$sel_deptos, ignoreNULL = FALSE, {
+    nuevo <- input$sel_deptos %||% character(0)
+    if (!setequal(nuevo, rv$deptos)) rv$deptos <- nuevo
+  })
+  observeEvent(input$sel_mpios, ignoreNULL = FALSE, {
+    nuevo <- input$sel_mpios %||% character(0)
+    if (!setequal(nuevo, rv$mpios)) rv$mpios <- nuevo
+  })
+  observeEvent(rv$deptos, ignoreNULL = FALSE, {
+    if (!setequal(input$sel_deptos %||% character(0), rv$deptos)) {
+      updatePickerInput(session, "sel_deptos", selected = rv$deptos)
+    }
+    # Municipios: solo los de los departamentos elegidos
+    rv$mpios <- rv$mpios[substr(rv$mpios, 1, 2) %in% rv$deptos]
+    if (identical(rv$nivel, "municipal")) {
+      updatePickerInput(session, "sel_mpios", choices = opciones_mpios(rv$deptos), selected = rv$mpios)
+    }
+  })
+  observeEvent(rv$mpios, ignoreNULL = FALSE, {
+    if (!setequal(input$sel_mpios %||% character(0), rv$mpios)) {
+      updatePickerInput(session, "sel_mpios", selected = rv$mpios)
+    }
+  })
+
+  observeEvent(input$todos_deptos, rv$deptos <- DEPTOS$coddepto)
+  observeEvent(input$limpiar_territorio, { rv$deptos <- character(0); rv$mpios <- character(0) })
+  observeEvent(input$todos_mpios_deptos, rv$mpios <- UNIVERSO$codmpio[UNIVERSO$coddepto %in% rv$deptos])
+  observeEvent(input$todos_mpios_pais, { rv$deptos <- DEPTOS$coddepto; rv$mpios <- UNIVERSO$codmpio })
+
+  output$chips_territorio <- renderUI({
+    if (identical(rv$nivel, "municipal")) {
+      sin_mapa <- setdiff(rv$mpios, MAPA_MPIOS$codmpio)
+      tagList(
+        p(class = "contador", `aria-live` = "polite",
+          sprintf("Municipios seleccionados: %s en %s departamentos", fmt_num(length(rv$mpios)),
+                  fmt_num(length(unique(substr(rv$mpios, 1, 2)))))),
+        if (length(sin_mapa)) p(class = "nota", icon("circle-info"),
+                                if (length(sin_mapa) == 1)
+                                  sprintf(" %s no aparece en el mapa (no tiene polígono), pero sí se exporta.", lista_nombres(sin_mapa))
+                                else sprintf(" %s no aparecen en el mapa (no tienen polígono), pero sí se exportan.", lista_nombres(sin_mapa))))
+    } else {
+      tagList(
+        p(class = "contador", `aria-live` = "polite", sprintf("Departamentos seleccionados: %d", length(rv$deptos))),
+        div(class = "chips", lapply(sort(unname(NOMBRE_DEPTO[rv$deptos])), function(n) {
+          cod <- names(NOMBRE_DEPTO)[NOMBRE_DEPTO == n][1]
+          span(class = "chip", n,
+               tags$button(type = "button", class = "chip__quitar", `data-accion` = "quitar_depto",
+                           `data-id` = cod, `aria-label` = paste("Quitar", n), "×"))
+        })))
+    }
+  })
+
+  output$pista_2 <- renderText({
+    if (length(territorio()) > 0) "" else if (identical(rv$nivel, "municipal"))
+      "Selecciona al menos un municipio para continuar" else "Selecciona al menos un departamento para continuar"
+  })
+  observe(habilitar("continuar_2", length(territorio()) > 0))
+
+  # ---- Mapa ----
+  capa_deptos <- function(mapa, sel, nivel) {
+    marcado <- MAPA_DEPTOS$coddepto %in% sel
+    relleno <- if (nivel == "municipal") ifelse(marcado, "#E9E1F3", "#C6B4D9") else ifelse(marcado, "#958BD9", "#C6B4D9")
+    addPolygons(mapa, data = MAPA_DEPTOS, layerId = paste0("d_", MAPA_DEPTOS$coddepto), group = "deptos",
+                fillColor = relleno, fillOpacity = ifelse(marcado, 0.9, 0.55),
+                color = "#FFFFFF", weight = 1.2, opacity = 1, label = MAPA_DEPTOS$depto,
+                highlightOptions = highlightOptions(fillColor = "#FDDBD2", fillOpacity = 0.95, weight = 2))
+  }
+  capa_mpios_base <- function(mapa, deptos) {
+    m <- MAPA_MPIOS[MAPA_MPIOS$coddepto %in% deptos, ]
+    if (!nrow(m)) return(mapa)
+    addPolygons(mapa, data = m, layerId = paste0("m_", m$codmpio), group = "mpios",
+                fillColor = "#FFFFFF", fillOpacity = 0.75, color = "#B5A0D3", weight = 0.7, opacity = 1,
+                label = paste0(m$municipio, " (", m$depto, ")"),
+                highlightOptions = highlightOptions(fillColor = "#FDDBD2", fillOpacity = 0.95, weight = 1.5, bringToFront = TRUE))
+  }
+  capa_mpios_sel <- function(mapa, mpios) {
+    m <- MAPA_MPIOS[MAPA_MPIOS$codmpio %in% mpios, ]
+    if (!nrow(m)) return(mapa)
+    addPolygons(mapa, data = m, layerId = paste0("s_", m$codmpio), group = "mpios_sel",
+                fillColor = "#958BD9", fillOpacity = 0.9, color = "#FFFFFF", weight = 0.8, opacity = 1,
+                label = paste0(m$municipio, " (seleccionado)"),
+                highlightOptions = highlightOptions(fillColor = "#BE90DB", fillOpacity = 1, weight = 1.5))
+  }
+
+  output$mapa <- renderLeaflet({
+    req(paso() == 2, rv$nivel %in% c("departamental", "municipal"))
+    nivel <- rv$nivel
+    m <- leaflet(options = leafletOptions(zoomSnap = 0.25, attributionControl = FALSE, minZoom = 4)) |>
+      fitBounds(-79.2, -4.3, -66.8, 12.6) |>
+      capa_deptos(isolate(rv$deptos), nivel)
+    if (nivel == "municipal") m <- m |> capa_mpios_base(isolate(rv$deptos)) |> capa_mpios_sel(isolate(rv$mpios))
+    m
+  })
+  observeEvent(rv$deptos, ignoreInit = TRUE, {
+    req(paso() == 2)
+    proxy <- leafletProxy("mapa") |> clearGroup("deptos") |> capa_deptos(rv$deptos, rv$nivel)
+    if (identical(rv$nivel, "municipal")) {
+      proxy |> clearGroup("mpios") |> capa_mpios_base(rv$deptos) |> clearGroup("mpios_sel") |> capa_mpios_sel(rv$mpios)
+    }
+  })
+  observeEvent(rv$mpios, ignoreInit = TRUE, {
+    req(paso() == 2, identical(rv$nivel, "municipal"))
+    leafletProxy("mapa") |> clearGroup("mpios_sel") |> capa_mpios_sel(rv$mpios)
+  })
+  observeEvent(input$mapa_shape_click, {
+    id <- input$mapa_shape_click$id %||% ""
+    tipo <- substr(id, 1, 2); cod <- substring(id, 3)
+    alternar <- function(x, v) if (v %in% x) setdiff(x, v) else c(x, v)
+    if (tipo == "d_") rv$deptos <- alternar(rv$deptos, cod)
+    if (tipo %in% c("m_", "s_")) rv$mpios <- alternar(rv$mpios, cod)
+  })
+
+  # ---- Paso 3: periodo dinámico ----
+  rango_disponible <- reactive({
+    r <- rango_municipios()
+    r <- r[r$codmpio %in% territorio(), ]
+    if (!nrow(r)) r <- rango_municipios()
+    c(min(r$anio_min), max(r$anio_max))
+  })
+  observeEvent(paso(), {
+    req(paso() == 3)
+    rg <- rango_disponible()
+    valor <- if (!is.null(rv$anios_elegidos)) pmin(pmax(rv$anios_elegidos, rg[1]), rg[2]) else rg
+    if (valor[1] > valor[2]) valor <- rg
+    updateSliderInput(session, "anios", min = rg[1], max = rg[2], value = valor)
+  })
+  observeEvent(input$anios, { if (paso() == 3) rv$anios_elegidos <- as.integer(input$anios) })
+  output$texto_anios <- renderText(sprintf("Desde %d hasta %d", anios()[1], anios()[2]))
+  output$ayuda_anios <- renderText({
+    rg <- rango_disponible()
+    sprintf("Para tu selección hay datos del CEDE entre %d y %d. La disponibilidad cambia según la variable: lo verás en cada tarjeta.",
+            rg[1], rg[2])
+  })
+
+  # ---- Paso 4: categorías ----
+  output$contador_categorias <- renderText({
+    n <- length(input$categorias)
+    if (n == 0) "Aún no has elegido categorías" else if (n == 1) "Has seleccionado 1 categoría" else
+      sprintf("Has seleccionado %d categorías", n)
+  })
+  observe(habilitar("continuar_4", length(input$categorias) > 0))
+
+  # ---- Paso 5: catálogo ----
+  cob_sel <- reactive({
+    req(paso() %in% c(5, 7), length(territorio()) > 0)
+    calcular_cobertura(territorio(), anios()[1], anios()[2])
+  })
+  busqueda <- debounce(reactive(input$busqueda %||% ""), 250)
+
+  catalogo_filtrado <- reactive({
+    df <- CATALOGO[CATALOGO$panel_origen %in% (input$categorias %||% character(0)), ]
+    df$estado <- cob_sel()$estado[match(df$id_unico, cob_sel()$id_unico)]
+    df <- df[df$estado != "sin_datos", ]
+    if (!identical(rv$nivel, "municipal")) df <- df[df$metodo != "no_agregable", ]
+    if (isTRUE(input$modo_estricto)) df <- df[df$estado == "completa", ]
+    palabras <- strsplit(a_ascii(trimws(busqueda())), "\\s+")[[1]]
+    palabras <- palabras[nchar(palabras) > 0]
+    for (w in palabras) df <- df[grepl(w, df$texto_busqueda, fixed = TRUE), ]
+    df
+  })
+  observeEvent(list(busqueda(), input$modo_estricto, input$categorias), rv$limites <- list())
+
+  output$resumen_catalogo <- renderText({
+    n <- nrow(catalogo_filtrado())
+    base <- sprintf("%s %s para %s, %d–%d.", fmt_num(n), plural(n, "variable disponible", "variables disponibles"),
+                    etiqueta_territorio(), anios()[1], anios()[2])
+    if (identical(rv$nivel, "municipal")) base else
+      paste(base, "Las variables categóricas no aparecen porque no se pueden sumar ni promediar.")
+  })
+
+  lapply(CATEGORIAS$panel, function(pan) {
+    output[[paste0("titulo_", pan)]] <- renderText({
+      n <- sum(catalogo_filtrado()$panel_origen == pan)
+      sprintf("%s (%s %s)", NOMBRE_CAT[[pan]], fmt_num(n), plural(n, "variable disponible", "variables disponibles"))
+    })
+    output[[paste0("tarjetas_", pan)]] <- renderUI({
+      df <- catalogo_filtrado(); df <- df[df$panel_origen == pan, ]
+      if (!nrow(df)) {
+        return(p(class = "vacio", "Ninguna variable de esta categoría cumple los filtros. Prueba otra palabra, desactiva el modo estricto o amplía el periodo."))
+      }
+      limite <- rv$limites[[pan]] %||% 24
+      visibles <- head(df, limite)
+      tagList(
+        HTML(tarjetas_html(visibles, rv$carrito, agregado = !identical(rv$nivel, "municipal"))),
+        if (nrow(df) > limite) div(class = "mostrar-mas",
+          tags$button(type = "button", class = "btn btn-secundario", `data-accion` = "mas", `data-id` = pan,
+                      sprintf("Mostrar más (%s de %s)", fmt_num(limite), fmt_num(nrow(df))))))
+    })
+  })
+
+  etiqueta_territorio <- reactive({
+    S <- territorio()
+    switch(rv$nivel %||% "nacional",
+      nacional = "todo el país",
+      departamental = if (length(rv$deptos) == 1) NOMBRE_DEPTO[[rv$deptos]] else sprintf("%d departamentos", length(rv$deptos)),
+      municipal = if (length(S) == 1) NOMBRE_MPIO[[S]] else sprintf("%s municipios", fmt_num(length(S))))
+  })
+
+  # Aviso de persistencia: el carrito se conserva, pero se revalida con la nueva selección
+  observeEvent(paso(), {
+    req(paso() == 5, length(rv$carrito) > 0)
+    firma <- paste(paste(sort(territorio()), collapse = ","), anios()[1], anios()[2])
+    if (!identical(firma, rv$firma) && !is.null(rv$firma)) {
+      est <- cob_sel()$estado[match(rv$carrito, cob_sel()$id_unico)]
+      n <- sum(est != "completa", na.rm = TRUE)
+      if (n > 0) showNotification(type = "warning", duration = 10,
+        sprintf("Cambiaste el territorio o el periodo: %d variable(s) de tu panel ya no tienen cobertura completa (marcadas con ⚠). Se exportarán con valores vacíos (NA) donde falten datos.", n))
+    }
+    rv$firma <- firma
+  })
+
+  # ---- Acciones desde tarjetas, carrito, stepper y chips ----
+  observeEvent(input$accion_var, {
+    acc <- input$accion_var$accion; id <- input$accion_var$id
+    switch(acc,
+      ficha        = mostrar_ficha(id),
+      agregar      = if (id %in% rv$carrito) quitar(id) else intentar_agregar(id),
+      quitar       = quitar(id),
+      mas          = { lim <- rv$limites; lim[[id]] <- (lim[[id]] %||% 24) + 24; rv$limites <- lim },
+      quitar_depto = rv$deptos <- setdiff(rv$deptos, id),
+      ir_paso      = { n <- as.integer(id); if (n <= rv$max_paso) ir_a(n) }
+    )
+  })
+
+  agregar <- function(id) {
+    if (!id %in% rv$carrito) rv$carrito <- c(rv$carrito, id)
+    showNotification(paste("Agregada a tu panel:", DICC$variable_amigable[DICC$id_unico == id]), duration = 3)
+  }
+  quitar <- function(id) rv$carrito <- setdiff(rv$carrito, id)
+
+  mensaje_vacios <- function(id, det, en_panel = FALSE) {
+    nombre <- DICC$variable_amigable[DICC$id_unico == id]
+    S <- territorio(); partes <- character(0)
+    if (length(det$mpios_sin_datos)) {
+      partes <- c(partes, if (length(S) == 1)
+        sprintf("no tiene datos para %s en el periodo elegido", lista_nombres(det$mpios_sin_datos))
+      else sprintf("no tiene datos para %s de tus %s municipios (%s)", fmt_num(length(det$mpios_sin_datos)),
+                   fmt_num(length(S)), lista_nombres(det$mpios_sin_datos)))
+    }
+    if (length(det$anios_vacios)) {
+      ultimo <- max(det$anios[det$hay_dato], -Inf)
+      partes <- c(partes, if (is.finite(ultimo) && all(det$anios_vacios > ultimo))
+        sprintf("solo tiene datos hasta %d, así que %s %s", ultimo, compactar_anios(det$anios_vacios),
+                plural(length(det$anios_vacios), "quedará vacío", "quedarán vacíos"))
+      else sprintf("no tiene datos en %s", compactar_anios(det$anios_vacios)))
+    }
+    if (length(det$mpios_incompletos)) {
+      partes <- c(partes, sprintf("en %s municipio(s) solo cubre parte del periodo", fmt_num(length(det$mpios_incompletos))))
+    }
+    cierre <- if (en_panel) "Esos campos quedarán vacíos (NA) en tu panel." else "Si la agregas, esos campos quedarán vacíos (NA)."
+    sprintf("Ojo: la variable «%s» %s. %s", nombre, paste(partes, collapse = "; "), cierre)
+  }
+
+  intentar_agregar <- function(id) {
+    det <- detalle_cobertura(id, territorio(), anios()[1], anios()[2])
+    if (det$completa) return(agregar(id))
+    rv$pendiente <- id
+    showModal(modalDialog(
+      title = "Esta variable tendrá vacíos", easyClose = TRUE,
+      p(icon("triangle-exclamation", class = "texto-aviso"), " ", mensaje_vacios(id, det)),
+      p("¿Deseas agregarla de todas formas?"),
+      footer = tagList(modalButton("No, cancelar"),
+                       actionButton("confirmar_agregar", "Sí, agregar", class = "btn-primary"))))
+  }
+  observeEvent(input$confirmar_agregar, { removeModal(); req(rv$pendiente); agregar(rv$pendiente); rv$pendiente <- NULL })
+
+  # ---- Ficha técnica (botón "i") ----
+  mostrar_ficha <- function(id) {
+    v <- DICC[DICC$id_unico == id, ]
+    S <- territorio(); a <- anios()[1]; b <- anios()[2]
+    det <- detalle_cobertura(id, S, a, b)
+    en_panel <- id %in% rv$carrito
+    rv$ficha <- id
+
+    linea_tiempo <- div(class = "linea-tiempo", role = "img",
+      `aria-label` = if (length(det$anios_vacios)) paste("Años sin datos en tu selección:", compactar_anios(det$anios_vacios))
+                     else "Todos los años del periodo tienen datos",
+      lapply(seq_along(det$anios), function(i) span(
+        class = paste("lt-anio", if (det$hay_dato[i]) "lt-anio--dato" else "lt-anio--vacio"),
+        title = paste(det$anios[i], if (det$hay_dato[i]) "con datos" else "sin datos"))))
+
+    validacion_geo <- if (!length(det$mpios_sin_datos) && !length(det$mpios_incompletos)) {
+      div(class = "validacion validacion--ok", icon("circle-check"),
+          if (length(S) == 1) sprintf(" Cubre el municipio de %s.", NOMBRE_MPIO[[S]])
+          else sprintf(" Cubre los %s municipios de tu selección.", fmt_num(length(S))))
+    } else {
+      div(class = "validacion validacion--aviso", icon("triangle-exclamation"), " ", mensaje_vacios(id, det, en_panel))
+    }
+
+    showModal(modalDialog(
+      size = "l", easyClose = TRUE,
+      title = div(class = "ficha__titulo",
+                  div(h3(v$variable_amigable), code(v$variable_tecnica)),
+                  tags$button(type = "button", class = "btn-close", `data-bs-dismiss` = "modal", `aria-label` = "Cerrar")),
+      div(class = "ficha",
+          div(class = "ficha__seccion", h4(icon("circle-info"), " Para qué sirve"),
+              p(if (nzchar(v$descripcion_larga)) v$descripcion_larga else "Sin descripción en el diccionario del CEDE.")),
+          div(class = "ficha__seccion", h4(icon("calendar"), " Periodo"),
+              p(sprintf("Disponible entre %d y %d a nivel nacional.", v$anio_inicio, v$anio_fin),
+                if (nzchar(v$lista_anios_faltantes)) sprintf(" Años sin datos en ningún municipio: %s.",
+                                                             compactar_anios(as.integer(strsplit(v$lista_anios_faltantes, ", ")[[1]])))),
+              p(class = "ficha__sub", sprintf("Tu periodo %d–%d en tu selección:", a, b)),
+              linea_tiempo,
+              div(class = "leyenda", span(class = "lt-anio lt-anio--dato"), " Con datos ",
+                  span(class = "lt-anio lt-anio--vacio"), " Sin datos")),
+          div(class = "ficha__seccion", h4(icon("map"), " Territorio"),
+              p(sprintf("Tiene datos en el %s de los municipios del país (%s de %s) y en %d departamentos.",
+                        fmt_pct(v$pct_municipios), fmt_num(v$n_municipios), fmt_num(nrow(UNIVERSO)), v$n_departamentos)),
+              validacion_geo),
+          if (!identical(rv$nivel, "municipal")) div(class = "ficha__seccion", h4(icon("layer-group"), " Cómo se agrega"),
+              p(sprintf("Nivel %s: %s.", NIVELES[[rv$nivel]], METODO_TEXTO[[v$metodo]]))),
+          div(class = "ficha__seccion ficha__seccion--doble",
+              div(h4(icon("landmark"), " Fuente"), p(v$fuente %||% "")),
+              div(h4(icon("ruler"), " Unidad"), p(v$unidad_medida %||% "")))),
+      footer = actionButton("agregar_ficha", if (en_panel) "Quitar de mi panel" else "+ Agregar al panel",
+                            class = if (en_panel) "btn-secundario" else "btn-primary btn-grande")
+    ))
+  }
+  observeEvent(input$agregar_ficha, {
+    id <- rv$ficha; req(id); removeModal()
+    if (id %in% rv$carrito) quitar(id) else intentar_agregar(id)
+  })
+
+  # ---- Carrito (pantalla 6) ----
+  output$carrito <- renderUI({
+    ids <- rv$carrito
+    est <- if (paso() %in% c(5, 7) && length(ids)) cob_sel()$estado[match(ids, cob_sel()$id_unico)] else rep("completa", length(ids))
+    vars <- DICC[match(ids, DICC$id_unico), ]
+    cabecera <- h3(class = "carrito__titulo", `aria-live` = "polite",
+                   sprintf("Mi panel: %d variable%s seleccionada%s", length(ids),
+                           if (length(ids) == 1) "" else "s", if (length(ids) == 1) "" else "s"))
+    if (!length(ids)) {
+      return(tagList(cabecera, p(class = "vacio", "Aún no has agregado variables. Usa «+ Agregar al panel» en las tarjetas."),
+                     actionButton("ir_revision", "Revisar y exportar panel", class = "btn-exportar", disabled = NA)))
+    }
+    grupos <- split(seq_along(ids), factor(vars$panel_origen, levels = CATEGORIAS$panel), drop = TRUE)
+    tagList(
+      cabecera,
+      lapply(names(grupos), function(pan) {
+        idx <- grupos[[pan]]
+        div(class = "carrito__grupo",
+            h4(sprintf("%s (%d)", NOMBRE_CAT[[pan]], length(idx))),
+            lapply(idx, function(i) div(class = "pildora",
+              if (!identical(est[i], "completa"))
+                span(class = "pildora__aviso", role = "img", title = "Tendrá valores vacíos (NA) para parte de tu selección",
+                     `aria-label` = "Advertencia: tendrá valores vacíos", icon("triangle-exclamation")),
+              span(class = "pildora__nombre", title = vars$variable_amigable[i], vars$variable_amigable[i]),
+              tags$button(type = "button", class = "pildora__quitar", `data-accion` = "quitar", `data-id` = ids[i],
+                          `aria-label` = paste("Quitar", vars$variable_amigable[i]), title = "Quitar", "×"))))
+      }),
+      actionButton("ir_revision", "Revisar y exportar panel", class = "btn-exportar")
+    )
+  })
+  observeEvent(input$ir_revision, { req(length(rv$carrito) > 0); ir_a(7) })
+
+  # ---- Paso 7: revisión final ----
+  output$resumen_final <- renderUI({
+    req(paso() == 7)
+    ids <- rv$carrito; S <- territorio(); a <- anios()[1]; b <- anios()[2]
+    if (!length(ids)) return(p(class = "vacio", "Tu panel está vacío. Vuelve al catálogo para agregar variables."))
+    vars <- DICC[match(ids, DICC$id_unico), ]
+    cats <- unique(vars$panel_origen)
+    est  <- cob_sel()$estado[match(ids, cob_sel()$id_unico)]
+    territorio_txt <- switch(rv$nivel,
+      nacional = sprintf("Cubre todo el país (%d departamentos y %s municipios)", nrow(DEPTOS), fmt_num(length(S))),
+      departamental = sprintf("Cubre %d departamento%s (%s municipios)", length(rv$deptos),
+                              if (length(rv$deptos) == 1) "" else "s", fmt_num(length(S))),
+      municipal = sprintf("Cubre %d departamento%s y %s municipio%s seleccionado%s",
+                          length(unique(substr(S, 1, 2))), if (length(unique(substr(S, 1, 2))) == 1) "" else "s",
+                          fmt_num(length(S)), if (length(S) == 1) "" else "s", if (length(S) == 1) "" else "s"))
+    alertas <- lapply(cats, function(pan) {
+      n <- sum(vars$panel_origen == pan & est != "completa", na.rm = TRUE)
+      if (n == 0) return(NULL)
+      tags$li(if (n == 1)
+        sprintf("1 de tus variables de %s no tiene datos completos para tu selección. Se llenará con valores vacíos (NA) donde falten datos.", NOMBRE_CAT[[pan]])
+      else sprintf("%d de tus variables de %s no tienen datos completos para tu selección. Se llenarán con valores vacíos (NA) donde falten datos.", n, NOMBRE_CAT[[pan]]))
+    })
+    alertas <- Filter(Negate(is.null), alertas)
+    agregado <- !identical(rv$nivel, "municipal")
+    n_anios <- b - a + 1
+    vars_ok <- if (agregado) vars[vars$metodo != "no_agregable", ] else vars
+    filas <- switch(rv$nivel, nacional = n_anios, departamental = length(unique(substr(S, 1, 2))) * n_anios, length(S) * n_anios)
+    descripcion_filas <- switch(rv$nivel,
+      nacional = sprintf("El archivo tendrá %s filas (una por año). Columnas: año, municipios del territorio y, por cada variable, su total o promedio y cuántos municipios aportaron dato (columna __n_mpios).", fmt_num(filas)),
+      departamental = sprintf("El archivo tendrá %s filas (departamento × año). Columnas: código y nombre del departamento, año, municipios del territorio y, por cada variable, su total o promedio y cuántos municipios aportaron dato (columna __n_mpios).", fmt_num(filas)),
+      sprintf("El archivo tendrá %s filas (municipio × año) y %d columnas: código DANE, departamento, municipio, año y tus variables.", fmt_num(filas), 5 + length(ids)))
+    if (agregado) {
+      categoricas <- vars$variable_amigable[vars$metodo == "no_agregable"]
+      sin_unidad  <- vars_ok$variable_amigable[vars_ok$metodo == "suma_sin_unidad"]
+      if (length(categoricas)) alertas <- c(alertas, list(tags$li(
+        sprintf("No se incluirán por ser categóricas (no se pueden sumar ni promediar): %s.", paste(categoricas, collapse = "; ")))))
+      if (length(sin_unidad)) alertas <- c(alertas, list(tags$li(
+        sprintf("Se sumarán sin unidad confirmada en el diccionario (verifica que sean conteos): %s.", paste(sin_unidad, collapse = "; ")))))
+    }
+    tagList(
+      p(class = "resumen-final__texto",
+        sprintf("Estás a punto de construir un panel con %d variable%s de %d categoría%s (%s). %s, para el periodo %d–%d.",
+                length(ids), if (length(ids) == 1) "" else "s", length(cats), if (length(cats) == 1) "" else "s",
+                frase_categorias(cats), territorio_txt, a, b)),
+      p(class = "paso__ayuda", descripcion_filas),
+      if (agregado) p(class = "paso__ayuda",
+        "Cómo se agrega: los conteos, hectáreas, toneladas y pesos se suman; las tasas, porcentajes, índices y rendimientos se promedian ponderando por la población de cada municipio."),
+      if (length(alertas)) div(class = "validacion validacion--aviso", role = "alert",
+                               h4(icon("triangle-exclamation"), " Advertencia"), tags$ul(alertas))
+      else div(class = "validacion validacion--ok", icon("circle-check"), " Todas tus variables tienen cobertura completa."),
+      tags$details(class = "acordeon", tags$summary("Ver las variables de tu panel"),
+                   tags$ul(class = "lista-final", lapply(seq_along(ids), function(i)
+                     tags$li(vars$variable_amigable[i], " ", code(vars$variable_tecnica[i]),
+                             if (agregado) span(class = "nota", paste0(" (", METODO_TEXTO[[vars$metodo[i]]], ")")))))))
+  })
+
+  nombre_archivo <- function(ext) sprintf("Panel_CEDE_%s_%d-%d.%s", NIVELES[[rv$nivel %||% "nacional"]], anios()[1], anios()[2], ext)
+
+  output$descargar <- downloadHandler(
+    filename = function() nombre_archivo(input$formato),
+    content = function(file) {
+      withProgress(message = "Estamos cruzando tus variables con las bases del CEDE. Esto puede tardar unos segundos…", value = 0, {
+        res <- construir_panel(rv$carrito, territorio(), anios()[1], anios()[2],
+                               progreso = function(v, d) setProgress(v, detail = d))
+        if (!identical(rv$nivel, "municipal")) {
+          setProgress(0.9, detail = "Agregando los municipios")
+          res <- agregar_panel(res, rv$nivel)
+        }
+        dicc <- diccionario_export(res$vars, rv$nivel)
+        setProgress(0.95, detail = "Escribiendo el archivo")
+        if (input$formato == "xlsx") {
+          wb <- openxlsx::createWorkbook()
+          estilo <- openxlsx::createStyle(textDecoration = "bold", fgFill = "#C6B4D9", border = "bottom")
+          openxlsx::addWorksheet(wb, "Panel")
+          openxlsx::writeData(wb, "Panel", res$datos, headerStyle = estilo, keepNA = FALSE)
+          openxlsx::freezePane(wb, "Panel", firstRow = TRUE, firstCol = FALSE)
+          openxlsx::addWorksheet(wb, "Diccionario")
+          openxlsx::writeData(wb, "Diccionario", dicc, headerStyle = estilo)
+          openxlsx::setColWidths(wb, "Diccionario", cols = 1:ncol(dicc), widths = c(28, 40, 80, 24, 30, 26, 28, 18, 50, 30))
+          openxlsx::addWorksheet(wb, "Acerca de")
+          openxlsx::writeData(wb, "Acerca de", data.frame(
+            Campo = c("Generado con", "Fecha", "Nivel", "Territorio", "Periodo", "Fuente", "Créditos",
+                      if (!identical(rv$nivel, "municipal")) c("Agregación", "Columnas __n_mpios"),
+                      rep("Nota", length(res$notas))),
+            Valor = c("Panel Builder", format(Sys.time(), "%Y-%m-%d %H:%M"), NIVELES[[rv$nivel]],
+                      etiqueta_territorio(), paste(anios(), collapse = "–"),
+                      "Panel Municipal del CEDE (Universidad de los Andes)", "Dorcas Saray Caicedo Mosquera - Economista",
+                      if (!identical(rv$nivel, "municipal")) c(
+                        "Conteos, hectáreas, toneladas y pesos: suma de municipios. Tasas, porcentajes, índices y rendimientos: promedio ponderado por población (pobl_tot).",
+                        "Número de municipios con dato que aportan al total o promedio de cada año. Compáralo con n_municipios_territorio para saber si el total está completo."),
+                      res$notas)),
+            headerStyle = estilo)
+          openxlsx::setColWidths(wb, "Acerca de", cols = 1:2, widths = c(20, 110))
+          openxlsx::saveWorkbook(wb, file, overwrite = TRUE)
+        } else {
+          readr::write_excel_csv(res$datos, file, na = "")
+        }
+        setProgress(1)
+      })
+    }
+  )
+  output$descargar_dicc <- downloadHandler(
+    filename = function() sub("\\.csv$", "_diccionario.csv", nombre_archivo("csv")),
+    content = function(file) {
+      vars <- DICC[match(rv$carrito, DICC$id_unico), ]
+      repetidas <- vars$variable_tecnica[duplicated(vars$variable_tecnica)]
+      vars$columna <- ifelse(vars$variable_tecnica %in% c(repetidas, "codmpio", "coddepto", "departamento", "municipio", "ano"),
+                             paste0(vars$variable_tecnica, "__", vars$panel_origen), vars$variable_tecnica)
+      if (!identical(rv$nivel, "municipal")) vars <- vars[vars$metodo != "no_agregable", ]
+      readr::write_excel_csv(diccionario_export(vars, rv$nivel), file, na = "")
+    }
+  )
+}
+
+shinyApp(ui, server)
+]---"
+escribir_archivo(app, file.path(RUTA_APP, "app.R"))
+```
+
+# Celda 5 — Lanzador para compañeros
+
+`Iniciar_Panel_Builder.bat` busca R en el computador, instala los paquetes que falten (solo la primera vez, con internet) y abre la app en el navegador.
+
+```{r lanzador}
+instalar <- r"---[
+# Instala (solo una vez, con internet) los paquetes que necesita Panel Builder.
+paquetes <- c("shiny", "bslib", "shinyWidgets", "leaflet", "sf", "dplyr",
+              "arrow", "openxlsx", "readr", "stringi", "htmltools")
+faltan <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltan)) {
+  message("Instalando paquetes que faltan: ", paste(faltan, collapse = ", "))
+  install.packages(faltan, repos = "https://cloud.r-project.org")
+} else {
+  message("Todos los paquetes de Panel Builder ya están instalados.")
+}
+]---"
+iniciar <- r"---[
+# Lo ejecuta Iniciar_Panel_Builder.bat. Revisa paquetes y abre la app en el navegador.
+source("instalar_paquetes.R")
+shiny::runApp(".", launch.browser = TRUE)
+]---"
+bat <- r"---[
+@echo off
+chcp 65001 >nul
+title Panel Builder
+cd /d "%~dp0"
+
+rem Busca la version mas reciente de R instalada (para todos los usuarios o solo el actual)
+set "RSCRIPT="
+for /f "delims=" %%d in ('dir /b /ad /o-n "%ProgramFiles%\R\R-*" 2^>nul') do (
+  if not defined RSCRIPT if exist "%ProgramFiles%\R\%%d\bin\Rscript.exe" set "RSCRIPT=%ProgramFiles%\R\%%d\bin\Rscript.exe"
+)
+for /f "delims=" %%d in ('dir /b /ad /o-n "%LOCALAPPDATA%\Programs\R\R-*" 2^>nul') do (
+  if not defined RSCRIPT if exist "%LOCALAPPDATA%\Programs\R\%%d\bin\Rscript.exe" set "RSCRIPT=%LOCALAPPDATA%\Programs\R\%%d\bin\Rscript.exe"
+)
+
+if not defined RSCRIPT (
+  echo No se encontro R instalado en este computador.
+  echo Instala R desde https://cran.r-project.org/bin/windows/base/ y vuelve a abrir este archivo.
+  pause
+  exit /b 1
+)
+
+echo Iniciando Panel Builder...
+echo La aplicacion se abrira en tu navegador. NO cierres esta ventana mientras la uses.
+"%RSCRIPT%" iniciar_app.R
+pause
+]---"
+leeme <- r"---[
+PANEL BUILDER - Constructor de Paneles Socioeconómicos del CEDE
+Créditos: Dorcas Saray Caicedo Mosquera - Economista
+
+QUÉ NECESITAS
+1. Windows con R instalado (versión 4.3 o más reciente): https://cran.r-project.org/bin/windows/base/
+2. Internet SOLO la primera vez, para instalar los paquetes de R (unos minutos).
+
+CÓMO ABRIRLA
+1. Copia esta carpeta completa de la memoria USB a tu computador (por ejemplo, al Escritorio).
+   Funciona desde la USB, pero desde el disco es más rápida.
+2. Haz doble clic en "Iniciar_Panel_Builder.bat".
+3. Se abre una ventana negra y luego la app en tu navegador.
+   No cierres la ventana negra mientras uses la app; ciérrala al terminar.
+
+SI ALGO FALLA
+- "No se encontró R instalado": instala R desde el enlace de arriba.
+- Error al instalar paquetes: revisa tu conexión a internet y vuelve a abrir el .bat.
+- Windows muestra "Windows protegió su PC": clic en "Más información" y luego "Ejecutar de todas formas".
+
+QUÉ CONTIENE LA CARPETA
+- app.R y www/: la aplicación.
+- data/: los datos del CEDE ya procesados (no los modifiques).
+- insumos/ y reportes/: archivos de trabajo de la autora; no son necesarios para usar la app.
+
+Esta herramienta trabaja exclusivamente con datos oficiales del Panel Municipal del CEDE.
+]---"
+escribir_archivo(instalar, file.path(RUTA_APP, "instalar_paquetes.R"))
+escribir_archivo(iniciar,  file.path(RUTA_APP, "iniciar_app.R"))
+escribir_archivo(bat,      file.path(RUTA_APP, "Iniciar_Panel_Builder.bat"), crlf = TRUE)
+escribir_archivo(leeme,    file.path(RUTA_APP, "LEEME.txt"), crlf = TRUE)
+```
+
+# Celda 6 — Verificación sin abrir la app
+
+```{r verificacion}
+# 1. El código de la app no tiene errores de sintaxis
+invisible(parse(file.path(RUTA_APP, "app.R"), encoding = "UTF-8"))
+
+# 2. El diccionario tiene las columnas que usa la app
+dm <- readRDS(file.path(RUTA_APP, "data", "diccionario_maestro.rds"))
+columnas_app <- c("id_unico", "panel_origen", "variable_tecnica", "variable_amigable", "tipo_dato",
+                  "es_identificador", "etiquetas_busqueda", "descripcion_larga", "unidad_medida", "fuente",
+                  "anio_inicio", "anio_fin", "lista_anios_faltantes", "n_observaciones",
+                  "n_municipios", "pct_municipios", "n_departamentos")
+faltan_cols <- setdiff(columnas_app, names(dm))
+
+# 3. El universo trae la columna 'origen' (Notebook 1 actualizado)
+u <- readRDS(file.path(RUTA_APP, "data", "universo_geografico.rds"))
+
+chequeos <- data.frame(
+  verificacion = c("app.R sin errores de sintaxis", "Diccionario con las columnas requeridas",
+                   "Universo generado por la versión final del Notebook 1",
+                   "Archivos www/ presentes", "Lanzador presente"),
+  resultado = c(TRUE, length(faltan_cols) == 0, all(c("origen", "en_shapefile") %in% names(u)),
+                all(file.exists(file.path(RUTA_WWW, c("styles.css", "app.js")))),
+                file.exists(file.path(RUTA_APP, "Iniciar_Panel_Builder.bat")))
+)
+chequeos$resultado <- ifelse(chequeos$resultado, "✔ OK", "✘ FALLA")
+print(chequeos)
+if (length(faltan_cols)) message("Columnas faltantes: ", paste(faltan_cols, collapse = ", "))
+cat("\nVariables en el catálogo:", sum(!dm$es_identificador & dm$n_observaciones > 0),
+    "| Municipios en el universo:", nrow(u), "\n")
+```
+
+# Celda 7 — Abrir la app
+
+Se abre en tu navegador. Para detenerla, presiona el botón rojo **Stop** de la consola (o `Esc`).
+
+```{r lanzar, eval=FALSE}
+shiny::runApp(RUTA_APP, launch.browser = TRUE)
+```
+
+### Guía de prueba (paso a paso)
+
+1.  **Bienvenida:** aparecen el título, el mensaje sobre los datos del CEDE y el pie de página con los créditos.
+2.  **Nacional:** el asistente salta directo al periodo; en el indicador de pasos el 2 dice "Todo el país".
+3.  **Departamental:** haz clic en 2 departamentos del mapa (se pintan) y quita uno desde su chip ×. "Continuar" solo se activa con al menos uno.
+4.  **Municipal:** clic en Cundinamarca y luego en Chía en el mapa (o desde la lista). Prueba "Todos los municipios del país".
+5.  **Periodo:** el rango del slider se ajusta a los datos de tu selección.
+6.  **Categorías:** activa Salud y Educación; el contador cambia.
+7.  **Catálogo:** busca "bebés" (debe encontrar mortalidad infantil gracias a las etiquetas), abre una ficha "i", agrega una variable con "Cobertura parcial" (debe pedir confirmación) y activa el modo estricto (deben desaparecer las parciales).
+8.  **Persistencia:** vuelve al paso 2, cambia el territorio y regresa: el carrito se conserva y avisa si alguna variable perdió cobertura.
+9.  **Exportar:** descarga en Excel (3 hojas: Panel, Diccionario, Acerca de) y en CSV. Revisa el nombre sugerido, por ejemplo `Panel_CEDE_Municipal_2010-2023.xlsx`.
+10. **Agregación:** en Departamental, elige un departamento y una variable de conteo. Compara el total de un año con la suma de sus municipios, que puedes obtener exportando ese mismo departamento en nivel Municipal.
+
+# Celda 8 — Preparar la carpeta para compartir por memoria USB
+
+Crea `Panel_Builder_compartir/` con solo lo necesario (sin `insumos/`, `reportes/` ni el caché intermedio). Copia esa carpeta completa a la memoria USB.
+
+```{r compartir}
+destino <- file.path(RUTA_BASE, "Panel_Builder_compartir")
+if (dir.exists(destino)) unlink(destino, recursive = TRUE)
+dir.create(file.path(destino, "data", "paneles"), recursive = TRUE)
+dir.create(file.path(destino, "www"))
+
+archivos_raiz <- c("app.R", "instalar_paquetes.R", "iniciar_app.R", "Iniciar_Panel_Builder.bat", "LEEME.txt")
+ok <- c(
+  file.copy(file.path(RUTA_APP, archivos_raiz), destino),
+  file.copy(file.path(RUTA_WWW, c("styles.css", "app.js")), file.path(destino, "www")),
+  file.copy(file.path(RUTA_APP, "data", c("diccionario_maestro.rds", "universo_geografico.rds",
+                                          "mapa_departamentos.rds", "mapa_municipios.rds",
+                                          "cobertura_var_mpio.parquet")), file.path(destino, "data")),
+  file.copy(list.files(file.path(RUTA_APP, "data", "paneles"), full.names = TRUE), file.path(destino, "data", "paneles"))
+)
+if (!all(ok)) stop("Algunos archivos no se copiaron. Revisa que la app no esté abierta.", call. = FALSE)
+
+tam <- sum(file.size(list.files(destino, recursive = TRUE, full.names = TRUE))) / 1e6
+message("✔ Carpeta lista para compartir: ", destino, " (", round(tam, 1), " MB)")
+```
+
+**Lo que necesita cada compañero:** Windows con R 4.3 o superior instalado. La primera vez, el lanzador instala los paquetes (requiere internet unos minutos). Después funciona sin conexión. Todas las instrucciones están en `LEEME.txt`.

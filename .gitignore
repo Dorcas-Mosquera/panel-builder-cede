@@ -1,0 +1,9 @@
+data/
+reportes/
+cede/
+shape/
+*.parquet
+*.rds
+*.xlsx
+.DS_Store
+*.html

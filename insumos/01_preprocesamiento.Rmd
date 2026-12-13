@@ -1,0 +1,850 @@
+---
+title: "Panel Builder — Notebook 1: Pre-procesamiento"
+subtitle: "Diccionario Maestro, paneles optimizados y mapas simplificados (datos oficiales del CEDE)"
+author: "Dorcas Saray Caicedo Mosquera - Economista"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+# Cómo usar este notebook
+
+Ejecuta las celdas **en orden**, una por una (botón ▶ de cada chunk en RStudio). Cada celda imprime un resumen de lo que hizo. Si algo está mal, se detiene con un mensaje que indica qué revisar y en qué archivo de `app/reportes/` está el detalle.
+
+**Antes de empezar**, copia `diccionario_pdf.csv` (entregado junto con este notebook) en: `ruta/a/panel-builder/app/insumos/`
+
+**Primera ejecución:** la celda 3 (mapeo de Salud) se detiene a propósito para que valides el archivo `salud_mapeo_columnas.xlsx`. Es una revisión única de 40 filas.
+
+| Salida | Ubicación (`app/data/`) | Uso en la app |
+|----|----|----|
+| Diccionario Maestro | `diccionario_maestro.rds` | Se carga al iniciar |
+| Cobertura variable × municipio | `cobertura_var_mpio.parquet` | Modo Estricto y alertas |
+| Universo geográfico | `universo_geografico.rds` | Listas de municipios y esqueleto |
+| Mapas simplificados | `mapa_municipios.rds`, `mapa_departamentos.rds` | Se cargan al iniciar |
+| 6 paneles | `paneles/<panel>.parquet` | Solo al exportar (lazy loading) |
+
+------------------------------------------------------------------------
+
+# Celda 1 — Configuración, paquetes y rutas
+
+```{r configuracion}
+# ---- 1.1 Paquetes requeridos ------------------------------------------------
+paquetes <- c("readxl", "readr", "dplyr", "stringr", "stringi",
+              "sf", "rmapshaper", "arrow", "openxlsx")
+
+faltantes <- paquetes[!vapply(paquetes, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltantes) > 0) {
+  stop("Faltan paquetes. Ejecuta en la consola:\n  install.packages(c(",
+       paste0('"', faltantes, '"', collapse = ", "), "))", call. = FALSE)
+}
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(stringr)
+  library(sf)
+})
+
+# ---- 1.2 Rutas ----------------------------------------------------------------
+# La variable de entorno solo existe para pruebas; en tu PC usa la ruta fija.
+RUTA_BASE     <- Sys.getenv("PANEL_BUILDER_BASE", "ruta/a/panel-builder")
+RUTA_CEDE     <- file.path(RUTA_BASE, "cede")
+RUTA_SHAPE    <- file.path(RUTA_BASE, "shape", "MGN_ADM_MPIO_GRAFICO.shp")
+RUTA_APP      <- file.path(RUTA_BASE, "app")
+RUTA_DATA     <- file.path(RUTA_APP, "data")
+RUTA_PANELES  <- file.path(RUTA_DATA, "paneles")
+RUTA_INSUMOS  <- file.path(RUTA_APP, "insumos")
+RUTA_REPORTES <- file.path(RUTA_APP, "reportes")
+
+for (d in c(RUTA_DATA, RUTA_PANELES, RUTA_INSUMOS, RUTA_REPORTES)) {
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+
+# ---- 1.3 Catálogo de paneles ---------------------------------------------------
+# El orden importa: "generales" va primero porque define el universo geográfico.
+PANELES <- data.frame(
+  panel     = c("generales", "gobierno", "conflicto", "educacion", "agricultura", "salud"),
+  prefijo   = c("CG", "BG", "CV", "ED", "AT", "SS"),
+  categoria = c("Características Generales", "Fiscal y Buen Gobierno",
+                "Conflicto y Violencia", "Educación",
+                "Agricultura y Tierra", "Salud y Servicios Públicos"),
+  archivo   = c("PANEL_CARACTERISTICAS_GENERALES(2024).xlsx",
+                "PANEL_BUEN_GOBIERNO(2024).xlsx",
+                "PANEL_CONFLICTO_Y_VIOLENCIA(2024).xlsx",
+                "PANEL_DE_EDUCACION(2023).xlsx",
+                "PANEL_AGRICULTURA_Y_TIERRA(2024).xlsx",
+                "PANEL_SALUD_Y_SERVICIOS.xlsx"),
+  stringsAsFactors = FALSE
+)
+
+# ---- 1.4 Constantes de negocio --------------------------------------------------
+N_DEPTOS_NACIONAL  <- 33     # 32 departamentos + Bogotá (confirmado)
+UMBRAL_NACIONAL    <- 0.90   # cob_nacional exige > 90 % de municipios
+COLUMNAS_ID        <- c("codmpio", "coddepto", "ano", "municipio", "depto",
+                        "codprovincia", "provincia")
+# Celdas que se tratan como vacías al leer los Excel (supuesto documentado)
+NA_STRINGS         <- c("", "NA", "N/A", "#N/A", "n.d.", "ND", "-")
+
+# ---- 1.5 Verificación de archivos fuente -------------------------------------------
+rutas_excel <- file.path(RUTA_CEDE, PANELES$archivo)
+estado_archivos <- data.frame(
+  archivo = c(PANELES$archivo, basename(RUTA_SHAPE)),
+  existe  = file.exists(c(rutas_excel, RUTA_SHAPE))
+)
+print(estado_archivos)
+if (!all(estado_archivos$existe)) {
+  stop("Hay archivos fuente que no existen en la ruta indicada (ver tabla).", call. = FALSE)
+}
+if (!file.exists(file.path(RUTA_INSUMOS, "diccionario_pdf.csv"))) {
+  stop("Copia 'diccionario_pdf.csv' en: ", RUTA_INSUMOS, call. = FALSE)
+}
+message("✔ Configuración lista. R ", getRversion(), " | Salidas en: ", RUTA_DATA)
+```
+
+# Celda 2 — Funciones auxiliares
+
+```{r funciones}
+# Normaliza el código DANE de municipio a texto de 5 dígitos ("5001" -> "05001").
+normalizar_codmpio <- function(x) {
+  if (is.numeric(x)) {
+    out <- ifelse(is.na(x), NA_character_, sprintf("%05.0f", x))
+  } else {
+    out <- sub("\\.0+$", "", trimws(as.character(x)))
+    out[out == ""] <- NA_character_
+    out <- ifelse(is.na(out), NA_character_, str_pad(out, 5, pad = "0"))
+  }
+  out
+}
+
+# Texto sin tildes, en minúscula (para etiquetas de búsqueda).
+a_ascii <- function(x) tolower(stringi::stri_trans_general(x, "Latin-ASCII"))
+
+# Normalización "tolerante a encoding" para comparar encabezados:
+# elimina tildes, ñ y caracteres dañados (�) de la misma forma en ambos lados.
+normalizar_comparacion <- function(x) {
+  x <- tolower(enc2utf8(as.character(x)))
+  x <- gsub("[^a-z0-9 ]", " ", x)
+  str_squish(x)
+}
+
+# Guarda un reporte CSV (UTF-8 con BOM, abre bien en Excel) y devuelve su ruta.
+guardar_reporte <- function(df, nombre) {
+  ruta <- file.path(RUTA_REPORTES, nombre)
+  readr::write_excel_csv(df, ruta)
+  ruta
+}
+
+# Escribe un .xlsx avisando claramente si el archivo está abierto en Excel.
+guardar_xlsx_seguro <- function(df, ruta) {
+  tryCatch(
+    openxlsx::write.xlsx(df, ruta, overwrite = TRUE),
+    error = function(e) stop("No se pudo escribir '", basename(ruta),
+                             "'. ¿Está abierto en Excel? Ciérralo y vuelve a ejecutar.",
+                             call. = FALSE)
+  )
+}
+
+# Lee un Excel del CEDE completo (todas las filas se usan para inferir tipos).
+leer_excel_panel <- function(archivo) {
+  df <- readxl::read_excel(file.path(RUTA_CEDE, archivo), sheet = 1,
+                           guess_max = 1e5, na = NA_STRINGS,
+                           .name_repair = "minimal", progress = FALSE)
+  names(df) <- trimws(names(df))
+  if (anyDuplicated(names(df))) {
+    dup <- unique(names(df)[duplicated(names(df))])
+    warning("Columnas con nombre repetido en ", archivo, ": ",
+            paste(dup, collapse = ", "), ". Se renombran con sufijo '__dupN'.")
+    names(df) <- make.unique(names(df), sep = "__dup")
+  }
+  df
+}
+
+message("✔ Funciones cargadas.")
+```
+
+# Celda 3 — Mapeo de columnas del panel de Salud
+
+El Excel de Salud trae encabezados descriptivos en español, no nombres técnicos. Esta celda empareja cada encabezado con su nombre técnico del PDF (`subsidiado`, `TMI`, etc.) por similitud de texto y **pide tu validación una única vez**.
+
+**Qué hacer cuando se detenga:**
+
+1.  Abre `app/insumos/salud_mapeo_columnas.xlsx`.
+2.  Revisa que cada `encabezado_excel` corresponda a su `variable_tecnica` (la columna `descripcion_pdf` te ayuda). Las filas con `puntaje` bajo merecen más atención.
+3.  Corrige `variable_tecnica` si hace falta y cambia `validado` a `TRUE` en todas las filas.
+4.  Guarda, cierra Excel y vuelve a ejecutar esta celda.
+
+```{r mapeo_salud}
+dicc_pdf <- readr::read_csv(file.path(RUTA_INSUMOS, "diccionario_pdf.csv"),
+                            col_types = readr::cols(.default = "c"),
+                            locale = readr::locale(encoding = "UTF-8"))
+
+archivo_salud   <- PANELES$archivo[PANELES$panel == "salud"]
+encabezados_sal <- trimws(names(readxl::read_excel(file.path(RUTA_CEDE, archivo_salud),
+                                                   n_max = 0, .name_repair = "minimal")))
+
+# Las dos primeras columnas deben ser las llaves (código DANE y año).
+stopifnot(
+  "La columna 1 de Salud no parece el código DANE" =
+    grepl("digo dane", normalizar_comparacion(encabezados_sal[1])),
+  "La columna 2 de Salud no parece el año" =
+    grepl("^a ?o$", normalizar_comparacion(encabezados_sal[2]))
+)
+encabezados_var <- encabezados_sal[-(1:2)]
+
+pdf_salud <- dicc_pdf |>
+  filter(panel_origen == "salud", !variable_tecnica %in% c("codmpio", "ano")) |>
+  arrange(as.integer(orden_pdf))
+
+ruta_mapeo <- file.path(RUTA_INSUMOS, "salud_mapeo_columnas.xlsx")
+
+if (!file.exists(ruta_mapeo)) {
+  # --- Propuesta automática: similitud Jaccard + pequeño premio por posición ---
+  stop_es <- c("de", "del", "la", "las", "el", "los", "en", "al", "a", "y", "o",
+               "con", "por", "para", "un", "una", "que", "se")
+  tokens <- function(x) {
+    t <- strsplit(normalizar_comparacion(x), " ", fixed = TRUE)
+    lapply(t, function(v) setdiff(v[nchar(v) > 1], stop_es))
+  }
+  t_xl  <- tokens(encabezados_var)
+  t_pdf <- tokens(paste(pdf_salud$descripcion_larga, gsub("_", " ", pdf_salud$variable_tecnica)))
+
+  puntajes <- expand.grid(i = seq_along(t_xl), j = seq_along(t_pdf))
+  puntajes$jaccard <- mapply(function(i, j) {
+    a <- t_xl[[i]]; b <- t_pdf[[j]]
+    if (!length(a) || !length(b)) return(0)
+    length(intersect(a, b)) / length(union(a, b))
+  }, puntajes$i, puntajes$j)
+  dist_pos <- abs(puntajes$i - puntajes$j)
+  puntajes$puntaje <- puntajes$jaccard + ifelse(dist_pos == 0, 0.15, ifelse(dist_pos == 1, 0.08, 0))
+
+  # Asignación voraz 1 a 1 (el mejor par disponible primero)
+  puntajes <- puntajes[order(-puntajes$puntaje), ]
+  asignado_i <- asignado_j <- integer(0); pares <- list()
+  for (k in seq_len(nrow(puntajes))) {
+    i <- puntajes$i[k]; j <- puntajes$j[k]
+    if (!(i %in% asignado_i) && !(j %in% asignado_j)) {
+      asignado_i <- c(asignado_i, i); asignado_j <- c(asignado_j, j)
+      pares[[length(pares) + 1]] <- puntajes[k, ]
+    }
+  }
+  pares <- bind_rows(pares) |> arrange(i)
+
+  propuesta <- data.frame(
+    posicion_excel    = pares$i + 2L,
+    encabezado_excel  = encabezados_var[pares$i],
+    variable_tecnica  = pdf_salud$variable_tecnica[pares$j],
+    descripcion_pdf   = pdf_salud$descripcion_larga[pares$j],
+    puntaje           = round(pares$puntaje, 2),
+    validado          = FALSE
+  )
+  guardar_xlsx_seguro(propuesta, ruta_mapeo)
+  print(propuesta[, c("posicion_excel", "encabezado_excel", "variable_tecnica", "puntaje")])
+  stop("Se creó la propuesta de mapeo de Salud. Valídala en:\n  ", ruta_mapeo,
+       "\n(marca validado = TRUE en todas las filas) y vuelve a ejecutar esta celda.",
+       call. = FALSE)
+}
+
+# --- Validación del mapeo ya revisado ---
+mapeo_salud <- readxl::read_excel(ruta_mapeo)
+problemas <- c(
+  if (nrow(mapeo_salud) != length(encabezados_var))
+    sprintf("El mapeo tiene %d filas y el Excel %d variables.", nrow(mapeo_salud), length(encabezados_var)),
+  if (!all(as.logical(mapeo_salud$validado) %in% TRUE))
+    "Hay filas con validado distinto de TRUE.",
+  if (anyDuplicated(mapeo_salud$variable_tecnica))
+    "Hay nombres técnicos repetidos en variable_tecnica.",
+  if (!identical(normalizar_comparacion(mapeo_salud$encabezado_excel[order(mapeo_salud$posicion_excel)]),
+                 normalizar_comparacion(encabezados_var)))
+    "Los encabezados del mapeo no coinciden con los del Excel actual (¿cambió el archivo?)."
+)
+if (length(problemas)) stop(paste(c("Mapeo de Salud inválido:", problemas), collapse = "\n  - "), call. = FALSE)
+
+no_en_pdf <- setdiff(mapeo_salud$variable_tecnica, pdf_salud$variable_tecnica)
+if (length(no_en_pdf)) warning("Nombres técnicos de Salud que no están en el PDF: ", paste(no_en_pdf, collapse = ", "))
+
+mapeo_salud <- mapeo_salud[order(mapeo_salud$posicion_excel), ]
+message("✔ Mapeo de Salud validado: ", nrow(mapeo_salud), " variables.")
+```
+
+# Celda 4 — Procesamiento de los 6 paneles
+
+Para cada panel, en orden: lee el Excel, estandariza las llaves (`codmpio` de 5 dígitos, `coddepto` de 2, `ano` entero), verifica duplicados `codmpio–ano` (si hay, **se detiene** y genera el reporte), calcula los Bloques B–E y la cobertura variable × municipio, y guarda el panel en parquet. Libera memoria entre paneles.
+
+⏱ Esta es la celda lenta (lectura de \~260 MB de Excel). Puede tardar varios minutos.
+
+```{r funciones_panel}
+estandarizar_llaves <- function(df, panel) {
+  if (panel == "salud") {
+    names(df) <- c("codmpio", "ano", mapeo_salud$variable_tecnica)
+  }
+  faltan <- setdiff(c("codmpio", "ano"), names(df))
+  if (length(faltan)) stop("El panel '", panel, "' no tiene: ", paste(faltan, collapse = ", "), call. = FALSE)
+
+  df$codmpio <- normalizar_codmpio(df$codmpio)
+  ano_num <- suppressWarnings(as.numeric(df$ano))
+  if (any(ano_num %% 1 != 0, na.rm = TRUE)) stop("Hay años no enteros en '", panel, "'.", call. = FALSE)
+  df$ano <- as.integer(ano_num)
+
+  # Filas sin llave: no pueden cruzarse, se descartan con reporte.
+  sin_llave <- is.na(df$codmpio) | is.na(df$ano) | !grepl("^[0-9]{5}$", df$codmpio)
+  if (any(sin_llave)) {
+    r <- guardar_reporte(df[sin_llave, c("codmpio", "ano")], paste0("filas_sin_llave_", panel, ".csv"))
+    warning(sum(sin_llave), " filas sin llave válida en '", panel, "' se descartan. Detalle: ", r)
+    df <- df[!sin_llave, ]
+  }
+
+  # coddepto siempre derivado de codmpio; si el Excel lo trae, se compara.
+  derivado <- substr(df$codmpio, 1, 2)
+  if ("coddepto" %in% names(df)) {
+    original <- str_pad(sub("\\.0+$", "", as.character(df$coddepto)), 2, pad = "0")
+    difiere  <- !is.na(original) & original != derivado
+    if (any(difiere)) {
+      r <- guardar_reporte(data.frame(codmpio = df$codmpio[difiere], coddepto_excel = original[difiere]),
+                           paste0("coddepto_inconsistente_", panel, ".csv"))
+      warning(sum(difiere), " filas con coddepto distinto al derivado en '", panel, "'. Detalle: ", r)
+    }
+  }
+  df$coddepto <- derivado
+
+  # Regla aprobada: duplicados codmpio-ano detienen el proceso.
+  dups <- df |> count(codmpio, ano, name = "n_filas") |> filter(n_filas > 1)
+  if (nrow(dups) > 0) {
+    r <- guardar_reporte(dups, paste0("duplicados_", panel, ".csv"))
+    stop("El panel '", panel, "' tiene ", nrow(dups), " combinaciones codmpio-ano duplicadas.\n",
+         "Detalle: ", r, call. = FALSE)
+  }
+
+  # Llaves primero y orden codmpio-ano (requisito del cálculo de cobertura).
+  df |> relocate(codmpio, coddepto, ano) |> arrange(codmpio, ano)
+}
+
+calcular_metadatos <- function(df, panel, prefijo, columnas_originales, universo_mpios) {
+  m <- df$codmpio; y <- df$ano; d <- df$coddepto
+  filas <- vector("list", length(columnas_originales))
+  cobertura <- vector("list", length(columnas_originales))
+
+  for (j in seq_along(columnas_originales)) {
+    col <- columnas_originales[j]
+    x   <- df[[col]]
+    validos <- !is.na(x)
+    if (is.character(x)) validos <- validos & trimws(x) != ""
+    # Solo cuentan filas de municipios del universo: los códigos de totales (xx000),
+    # "sin información" (xx999) o no departamentales (75xxx) no pueden exportarse.
+    idx <- which(validos & m %in% universo_mpios)
+    es_id <- col %in% COLUMNAS_ID
+    id_unico <- sprintf("%s_%d", prefijo, j)
+
+    tipo <- if (inherits(x, c("Date", "POSIXct"))) "Fecha" else
+      switch(class(x)[1], numeric = "Numérica", integer = "Numérica",
+             character = "Carácter", logical = "Lógica", class(x)[1])
+
+    # ---- Bloque B: cobertura temporal ----
+    anios <- sort(unique(y[idx]))
+    if (length(anios)) {
+      faltantes <- setdiff(seq(min(anios), max(anios)), anios)
+      b <- list(anio_inicio = min(anios), anio_fin = max(anios),
+                anios_con_datos = length(anios), n_anios_faltantes = length(faltantes),
+                lista_anios_faltantes = paste(faltantes, collapse = ", "))
+    } else {
+      b <- list(anio_inicio = NA_integer_, anio_fin = NA_integer_, anios_con_datos = 0L,
+                n_anios_faltantes = 0L, lista_anios_faltantes = "")
+    }
+
+    # ---- Bloques C, D y E: cobertura geográfica ----
+    mpios  <- sort(unique(m[idx]))
+    deptos <- sort(unique(d[idx]))
+    pct_mpios    <- length(mpios) / length(universo_mpios)
+    pct_deptos   <- min(length(deptos) / N_DEPTOS_NACIONAL, 1)
+
+    filas[[j]] <- data.frame(
+      id_unico = id_unico, panel_origen = panel, variable_tecnica = col,
+      tipo_dato = tipo, es_identificador = es_id, orden_excel = j,
+      anio_inicio = as.integer(b$anio_inicio), anio_fin = as.integer(b$anio_fin),
+      anios_con_datos = as.integer(b$anios_con_datos),
+      n_anios_faltantes = as.integer(b$n_anios_faltantes),
+      lista_anios_faltantes = b$lista_anios_faltantes,
+      cob_nacional = ifelse(length(deptos) >= N_DEPTOS_NACIONAL & pct_mpios > UMBRAL_NACIONAL, "Sí", "No"),
+      cob_departamental = ifelse(length(deptos) >= 2, "Sí", "No"),
+      cob_municipal = ifelse(length(mpios) >= 1, "Sí", "No"),
+      n_observaciones = length(idx), n_municipios = length(mpios), pct_municipios = pct_mpios,
+      n_departamentos = length(deptos), pct_departamentos = pct_deptos,
+      codigos_departamentos_cubiertos = paste(deptos, collapse = "; "),
+      lista_codigos_municipios_cubiertos = paste(mpios, collapse = ", "),
+      stringsAsFactors = FALSE
+    )
+
+    # ---- Tabla auxiliar variable x municipio (solo variables de análisis) ----
+    # df está ordenado por codmpio-ano y sin duplicados: cada "corrida" de rle es un
+    # municipio, su primer año es el mínimo, el último el máximo y su largo = n años.
+    if (!es_id && length(idx)) {
+      mm <- m[idx]; yy <- y[idx]
+      r   <- rle(mm)
+      fin <- cumsum(r$lengths); ini <- fin - r$lengths + 1L
+      ymin <- yy[ini]; ymax <- yy[fin]
+      falt <- character(length(ini))
+      con_hueco <- which(r$lengths < (ymax - ymin + 1L))
+      for (k in con_hueco) falt[k] <- paste(setdiff(ymin[k]:ymax[k], yy[ini[k]:fin[k]]), collapse = ", ")
+      cobertura[[j]] <- data.frame(id_unico = id_unico, codmpio = r$values,
+                                   anio_min = ymin, anio_max = ymax, n_anios = r$lengths,
+                                   anios_faltantes = falt, stringsAsFactors = FALSE)
+    }
+  }
+  list(diccionario = bind_rows(filas), cobertura = bind_rows(cobertura))
+}
+```
+
+```{r procesar_paneles}
+resultados_dicc <- list()
+resultados_cob  <- list()
+resumen_paneles <- list()
+universo_mpios  <- NULL
+universo_geo    <- NULL
+
+for (p in seq_len(nrow(PANELES))) {
+  panel <- PANELES$panel[p]
+  t0 <- Sys.time()
+  message("\n▶ Procesando '", panel, "' (", PANELES$archivo[p], ") ...")
+
+  df <- leer_excel_panel(PANELES$archivo[p])
+  n_filas_excel <- nrow(df)
+  df <- estandarizar_llaves(df, panel)
+  # Columnas originales del Excel (sin el coddepto derivado si el Excel no lo traía)
+  columnas_originales <- setdiff(names(df), if (panel != "generales") "coddepto")
+
+  # El universo geográfico sale del panel de Características Generales.
+  if (panel == "generales") {
+    universo_geo <- df |>
+      filter(!is.na(municipio)) |>
+      group_by(codmpio) |>
+      slice_max(ano, n = 1, with_ties = FALSE) |>
+      ungroup() |>
+      transmute(codmpio, coddepto, municipio = str_squish(municipio), depto = str_squish(depto))
+    universo_geo$origen <- "Características Generales"
+
+    # Códigos aprobados manualmente (municipios no vigentes con datos en otros paneles).
+    ruta_adicional <- file.path(RUTA_INSUMOS, "universo_adicional.xlsx")
+    if (file.exists(ruta_adicional)) {
+      adicional <- readxl::read_excel(ruta_adicional, col_types = "text") |>
+        mutate(codmpio = normalizar_codmpio(codmpio),
+               incluir = toupper(trimws(incluir)) %in% c("TRUE", "VERDADERO", "SI", "SÍ"),
+               municipio = str_squish(municipio)) |>
+        filter(incluir, !is.na(municipio), municipio != "", !codmpio %in% universo_geo$codmpio)
+      if (nrow(adicional)) {
+        nombres_dep <- universo_geo |> distinct(coddepto, depto) |> group_by(coddepto) |> slice(1) |> ungroup()
+        adicional <- adicional |>
+          transmute(codmpio, coddepto = substr(codmpio, 1, 2), municipio) |>
+          left_join(nombres_dep, by = "coddepto") |>
+          mutate(origen = "Adicional (curación manual)")
+        if (anyNA(adicional$depto)) stop("universo_adicional.xlsx tiene códigos de departamentos inexistentes.", call. = FALSE)
+        universo_geo <- bind_rows(universo_geo, adicional)
+        message("  + ", nrow(adicional), " municipios adicionales desde universo_adicional.xlsx")
+      }
+    }
+    universo_mpios <- universo_geo$codmpio
+    message("  Universo: ", length(universo_mpios), " municipios, ",
+            n_distinct(universo_geo$coddepto), " departamentos.")
+    if (n_distinct(universo_geo$coddepto) != N_DEPTOS_NACIONAL) {
+      warning("El universo tiene ", n_distinct(universo_geo$coddepto),
+              " departamentos (se esperaban ", N_DEPTOS_NACIONAL, ").")
+    }
+  }
+
+  meta <- calcular_metadatos(df, panel, PANELES$prefijo[p], columnas_originales, universo_mpios)
+  resultados_dicc[[panel]] <- meta$diccionario
+  resultados_cob[[panel]]  <- meta$cobertura
+
+  # Panel optimizado para la exportación (lectura por columnas en la app).
+  arrow::write_parquet(df, file.path(RUTA_PANELES, paste0(panel, ".parquet")), compression = "zstd")
+
+  fuera_universo <- setdiff(unique(df$codmpio), universo_mpios)
+  resumen_paneles[[panel]] <- data.frame(
+    panel = panel, filas_excel = n_filas_excel, filas_finales = nrow(df),
+    columnas = length(columnas_originales), municipios = n_distinct(df$codmpio),
+    codigos_fuera_universo = length(fuera_universo),
+    anio_min = min(df$ano), anio_max = max(df$ano),
+    segundos = round(as.numeric(difftime(Sys.time(), t0, units = "secs")))
+  )
+  if (length(fuera_universo)) {
+    fu <- sort(fuera_universo)
+    tipo <- ifelse(grepl("(000|999)$", fu), "Total o sin información (xx000 / xx999)",
+            ifelse(!substr(fu, 1, 2) %in% universo_geo$coddepto, "Código no departamental (ej. 75xxx)",
+                   "Posible municipio no vigente (ver universo_adicional.xlsx)"))
+    guardar_reporte(data.frame(codmpio = fu, tipo = tipo), paste0("codigos_fuera_universo_", panel, ".csv"))
+  }
+  rm(df, meta); invisible(gc())
+  message("  ✔ Listo en ", resumen_paneles[[panel]]$segundos, " s.")
+}
+
+resumen_paneles <- bind_rows(resumen_paneles)
+print(resumen_paneles)
+
+# Caché intermedio: permite re-ejecutar desde la celda 5 sin releer los Excel.
+saveRDS(list(resultados_dicc = resultados_dicc, resultados_cob = resultados_cob,
+             universo_geo = universo_geo, universo_mpios = universo_mpios,
+             resumen_paneles = resumen_paneles),
+        file.path(RUTA_DATA, "_intermedio_metadatos.rds"))
+message("✔ Caché intermedio guardado (_intermedio_metadatos.rds).")
+```
+
+# Celda 5 — Bloque A: descripción, fuente, unidad y nombres amigables
+
+Une los metadatos calculados con `diccionario_pdf.csv` (por panel y nombre técnico, sin distinguir mayúsculas). Luego genera el nombre amigable con esta prioridad:
+
+1.  `variable_amigable_manual` de `curacion_manual.xlsx`, si la escribiste.
+2.  La descripción del PDF recortada a su núcleo (ej. *"Ingresos tributarios prediales son los…"* → *"Ingresos tributarios prediales"*).
+3.  Reglas por prefijo técnico (`p_` → "Producción de…", `ac_` → "Área cosechada de…").
+4.  El nombre técnico limpio (guiones bajos → espacios).
+
+```{r bloque_a}
+# Si reiniciaste R, ejecuta las celdas 1-3 y esta recupera el resultado de la celda 4.
+if (!exists("resultados_dicc")) {
+  cache <- readRDS(file.path(RUTA_DATA, "_intermedio_metadatos.rds"))
+  list2env(cache, envir = environment())
+  message("↺ Metadatos recuperados del caché intermedio (no se releyeron los Excel).")
+}
+# Un caché de una versión anterior del notebook no tiene la columna "origen".
+if (!"origen" %in% names(universo_geo)) {
+  stop("Los metadatos en memoria o en el caché vienen de una versión anterior del notebook.\n",
+       "Ejecuta la celda 4 (procesar_paneles) y luego continúa desde aquí.", call. = FALSE)
+}
+
+diccionario <- bind_rows(resultados_dicc) |>
+  left_join(PANELES |> select(panel, categoria_principal = categoria),
+            by = c("panel_origen" = "panel"))
+
+pdf_join <- dicc_pdf |>
+  mutate(clave = tolower(variable_tecnica)) |>
+  select(panel_origen, clave, id_pdf, descripcion_larga, unidad_medida,
+         fuente, subcategoria, disponibilidad_pdf)
+
+diccionario <- diccionario |>
+  mutate(clave = tolower(variable_tecnica)) |>
+  left_join(pdf_join, by = c("panel_origen", "clave")) |>
+  select(-clave)
+
+# Algunos paneles listan codmpio/ano en el PDF sin ID: se completan con textos estándar.
+DESC_ID <- c(codmpio = "Código DANE del municipio", coddepto = "Código DANE del departamento",
+             ano = "Año", municipio = "Nombre del municipio", depto = "Nombre del departamento")
+faltan_desc <- is.na(diccionario$descripcion_larga) & diccionario$variable_tecnica %in% names(DESC_ID)
+diccionario$descripcion_larga[faltan_desc] <- unname(DESC_ID[diccionario$variable_tecnica[faltan_desc]])
+
+# ---- Nombre amigable automático ------------------------------------------------
+PREFIJOS_AMIGABLES <- c(
+  "^p_" = "Producción de ", "^ac_" = "Área cosechada de ", "^as_" = "Área sembrada de ",
+  "^r_" = "Rendimiento de ", "^docen_" = "Docentes - ", "^y_" = "Ingresos - ",
+  "^g_" = "Gastos - ", "^inv_" = "Inversión en "
+)
+
+# Las descripciones cortas (<= 90 caracteres) se usan completas: recortarlas en un
+# punto rompía abreviaturas como "educ. secundaria". Solo las largas se reducen a su núcleo.
+nucleo_descripcion <- function(desc) {
+  d <- str_squish(desc)
+  d <- sub("^[0-9]+(\\.[0-9]+)*\\.?\\s+", "", d)            # quita numeración "2.1.2 "
+  d <- sub("[.;:,]+$", "", d)
+  largo <- !is.na(d) & nchar(d) > 90
+  corte <- regexpr("\\s(son|es|corresponde|corresponden|se define|hace referencia)\\s|\\.\\s|:\\s", d)
+  recortar <- largo & !is.na(corte) & corte > 10
+  d[recortar] <- sub("[.;:,]+$", "", substr(d[recortar], 1, corte[recortar] - 1))
+  sigue_largo <- !is.na(d) & nchar(d) > 90
+  d[sigue_largo] <- paste0(sub("\\s+\\S*$", "", substr(d[sigue_largo], 1, 90)), "…")
+  d
+}
+
+# Diferencia variables distintas que el PDF describe con el mismo texto.
+desambiguar_nombres <- function(nombre, tec, panel, fuente) {
+  fuente <- ifelse(is.na(fuente), "", fuente)
+  # (a) Registro Único de Víctimas: prefijo o_/d_/e_ = ocurrencia/declaración/evento
+  tipos_ruv <- c(o = "ocurrencia", d = "declaración", e = "evento")
+  es_ruv <- panel == "conflicto" & grepl("^[ode]_", tec) & grepl("Registro Único de Víctimas", fuente)
+  tipo   <- unname(tipos_ruv[substr(tec, 1, 1)])
+  agregar <- es_ruv & !mapply(function(t, n) grepl(t, n, fixed = TRUE), tipo, tolower(nombre))
+  nombre[agregar] <- paste0(nombre[agregar], " (", tipo[agregar], ")")
+  # (b) Sufijo _cesed: el PDF indica que proviene del CESED (fuente distinta)
+  cesed <- grepl("_cesed$", tec, ignore.case = TRUE) & !grepl("cesed", nombre, ignore.case = TRUE)
+  nombre[cesed] <- paste0(nombre[cesed], " (CESED)")
+  # (c) Nombres que terminan en "estrato" y técnico terminado en número (s11_total_e1...e6)
+  estrato <- grepl("estrato$", nombre) & grepl("[0-9]$", tec)
+  nombre[estrato] <- paste(nombre[estrato], sub(".*?([0-9]+)$", "\\1", tec[estrato]))
+  # (d) Respaldo: si aún se repite dentro del panel, se agrega el nombre técnico
+  clave <- paste(panel, nombre)
+  repetido <- clave %in% clave[duplicated(clave)]
+  nombre[repetido] <- paste0(nombre[repetido], " (", tec[repetido], ")")
+  nombre
+}
+
+nombre_por_reglas <- function(tec) {
+  out <- tec
+  for (patron in names(PREFIJOS_AMIGABLES)) {
+    hit <- grepl(patron, tec)
+    out[hit] <- paste0(PREFIJOS_AMIGABLES[[patron]], gsub("_", " ", sub(patron, "", tec[hit])))
+  }
+  sin_regla <- out == tec
+  out[sin_regla] <- gsub("_", " ", tec[sin_regla])
+  out
+}
+
+capitalizar <- function(x) paste0(toupper(substr(x, 1, 1)), substr(x, 2, nchar(x)))
+
+diccionario <- diccionario |>
+  mutate(variable_amigable_auto = capitalizar(ifelse(
+    !is.na(descripcion_larga) & nchar(descripcion_larga) > 2,
+    nucleo_descripcion(descripcion_larga),
+    nombre_por_reglas(variable_tecnica)))) |>
+  mutate(variable_amigable_auto = desambiguar_nombres(variable_amigable_auto, variable_tecnica,
+                                                      panel_origen, fuente))
+
+# ---- Curación manual (se conserva lo que ya hayas escrito) ----------------------
+ruta_curacion <- file.path(RUTA_INSUMOS, "curacion_manual.xlsx")
+base_curacion <- diccionario |>
+  filter(!es_identificador) |>
+  select(panel_origen, variable_tecnica, variable_amigable_auto, descripcion_larga)
+
+if (file.exists(ruta_curacion)) {
+  previa <- readxl::read_excel(ruta_curacion, col_types = "text") |>
+    select(panel_origen, variable_tecnica, variable_amigable_manual, etiquetas_extra)
+  curacion <- base_curacion |> left_join(previa, by = c("panel_origen", "variable_tecnica"))
+} else {
+  curacion <- base_curacion |> mutate(variable_amigable_manual = NA_character_, etiquetas_extra = NA_character_)
+}
+curacion <- curacion |>
+  relocate(variable_amigable_manual, etiquetas_extra, .after = variable_amigable_auto)
+guardar_xlsx_seguro(curacion, ruta_curacion)
+
+diccionario <- diccionario |>
+  left_join(curacion |> select(panel_origen, variable_tecnica, variable_amigable_manual, etiquetas_extra),
+            by = c("panel_origen", "variable_tecnica")) |>
+  mutate(variable_amigable = ifelse(!is.na(variable_amigable_manual) & str_squish(variable_amigable_manual) != "",
+                                    str_squish(variable_amigable_manual), variable_amigable_auto))
+
+# ---- Etiquetas de búsqueda (sin tildes, para búsqueda tolerante) -----------------
+STOPWORDS <- c("de", "del", "la", "las", "el", "los", "en", "y", "o", "a", "por", "para",
+               "con", "que", "se", "su", "sus", "un", "una", "al", "lo", "como", "entre",
+               "sin", "sobre", "segun", "cada", "este", "esta", "son", "corresponde",
+               "corresponden", "otros", "otro", "total", "numero")
+palabras <- function(txt) {
+  w <- unlist(strsplit(a_ascii(ifelse(is.na(txt), "", txt)), "[^a-z0-9]+"))
+  w[nchar(w) >= 4 & !w %in% STOPWORDS]
+}
+diccionario$etiquetas_busqueda <- vapply(seq_len(nrow(diccionario)), function(i) {
+  r <- diccionario[i, ]
+  base <- c(a_ascii(r$categoria_principal), a_ascii(r$subcategoria),
+            palabras(r$variable_amigable), palabras(gsub("_", " ", r$variable_tecnica)),
+            palabras(r$descripcion_larga), palabras(r$etiquetas_extra))
+  base <- unique(base[!is.na(base) & base != ""])
+  paste(head(base, 20), collapse = ", ")
+}, character(1))
+
+message("✔ Bloque A listo. Variables con descripción del PDF: ",
+        sum(!is.na(diccionario$descripcion_larga)), " de ", nrow(diccionario))
+```
+
+# Celda 6 — Ensamble y guardado del Diccionario Maestro
+
+```{r ensamble}
+# Nombres de departamentos (ordenados alfabéticamente, según la especificación)
+nombres_depto <- universo_geo |> distinct(coddepto, depto)
+lookup_depto  <- setNames(nombres_depto$depto, nombres_depto$coddepto)
+diccionario$nombres_departamentos_cubiertos <- vapply(
+  strsplit(diccionario$codigos_departamentos_cubiertos, "; ", fixed = TRUE),
+  function(cods) paste(sort(unname(lookup_depto[cods[cods %in% names(lookup_depto)]])), collapse = "; "),
+  character(1))
+
+diccionario_maestro <- diccionario |>
+  transmute(
+    # Bloque A
+    id_unico, panel_origen, variable_tecnica, variable_amigable, tipo_dato, es_identificador,
+    categoria_principal, subcategoria, etiquetas_busqueda, descripcion_larga, unidad_medida, fuente,
+    # Bloque B
+    anio_inicio, anio_fin, anios_con_datos, n_anios_faltantes, lista_anios_faltantes,
+    # Bloque C
+    cob_nacional, cob_departamental, cob_municipal,
+    # Bloque D
+    n_observaciones, n_municipios, pct_municipios, n_departamentos, pct_departamentos,
+    # Bloque E
+    codigos_departamentos_cubiertos, nombres_departamentos_cubiertos, lista_codigos_municipios_cubiertos,
+    # Trazabilidad (extra)
+    id_pdf, orden_excel
+  ) |>
+  mutate(unidad_medida = ifelse(is.na(unidad_medida) | unidad_medida == "",
+                                "No especificada en el diccionario", unidad_medida)) |>
+  # Limpieza final: textos NA -> "" para evitar errores en la interfaz
+  mutate(across(where(is.character), ~ ifelse(is.na(.x), "", .x)))
+
+saveRDS(diccionario_maestro, file.path(RUTA_DATA, "diccionario_maestro.rds"))
+
+cobertura_var_mpio <- bind_rows(resultados_cob)
+arrow::write_parquet(cobertura_var_mpio, file.path(RUTA_DATA, "cobertura_var_mpio.parquet"),
+                     compression = "zstd")
+
+# Copia legible para revisión humana (no la usa la app)
+guardar_xlsx_seguro(diccionario_maestro, file.path(RUTA_REPORTES, "diccionario_maestro_revision.xlsx"))
+
+message("✔ Diccionario Maestro: ", nrow(diccionario_maestro), " filas (",
+        sum(!diccionario_maestro$es_identificador), " variables de análisis).")
+message("✔ Cobertura variable × municipio: ", formatC(nrow(cobertura_var_mpio), big.mark = ".", format = "d"), " filas.")
+```
+
+# Celda 7 — Mapas: lectura, simplificación y disolución por departamento
+
+Se reproyecta a MAGNA-SIRGAS Origen Nacional (EPSG:9377, en metros) para disolver y simplificar con precisión, y al final a WGS84 (EPSG:4326), que es lo que usa `leaflet`.
+
+```{r mapas}
+shp <- st_read(RUTA_SHAPE, quiet = TRUE)
+stopifnot("Faltan columnas esperadas en el shapefile" =
+            all(c("mpio_cdpmp", "dpto_ccdgo", "mpio_cnmbr", "dpto_cnmbr") %in% names(shp)))
+
+mpios_base <- shp |>
+  transmute(codmpio = as.character(mpio_cdpmp), coddepto = as.character(dpto_ccdgo),
+            nombre_shape_mpio = mpio_cnmbr, nombre_shape_depto = dpto_cnmbr) |>
+  st_transform(9377) |>
+  st_make_valid()
+
+# Nombres oficiales desde el panel (con tildes y mayúsculas correctas); respaldo: shapefile.
+mpios_base <- mpios_base |>
+  left_join(universo_geo |> select(codmpio, municipio, depto), by = "codmpio") |>
+  mutate(municipio = coalesce(municipio, str_to_title(nombre_shape_mpio)),
+         depto     = coalesce(depto, str_to_title(nombre_shape_depto))) |>
+  select(codmpio, coddepto, municipio, depto)
+
+# Departamentos: disolución de municipios (summarise + st_union, según la especificación)
+deptos_base <- mpios_base |>
+  group_by(coddepto) |>
+  summarise(depto = first(depto), geometry = st_union(geometry), .groups = "drop") |>
+  st_make_valid()
+
+mapa_municipios    <- rmapshaper::ms_simplify(mpios_base, keep = 0.05, keep_shapes = TRUE) |> st_transform(4326)
+mapa_departamentos <- rmapshaper::ms_simplify(deptos_base, keep = 0.05, keep_shapes = TRUE) |> st_transform(4326)
+
+saveRDS(mapa_municipios,    file.path(RUTA_DATA, "mapa_municipios.rds"))
+saveRDS(mapa_departamentos, file.path(RUTA_DATA, "mapa_departamentos.rds"))
+
+tam <- function(x) format(object.size(x), units = "MB")
+message("✔ Municipios: ", nrow(mapa_municipios), " polígonos | ", tam(shp), " → ", tam(mapa_municipios))
+message("✔ Departamentos: ", nrow(mapa_departamentos), " polígonos | ", tam(mapa_departamentos))
+```
+
+# Celda 8 — Universo geográfico y comparación con el Shapefile
+
+```{r universo}
+universo_geografico <- universo_geo |>
+  mutate(en_shapefile = codmpio %in% mapa_municipios$codmpio) |>
+  arrange(codmpio)
+saveRDS(universo_geografico, file.path(RUTA_DATA, "universo_geografico.rds"))
+
+solo_panel <- universo_geografico |> filter(!en_shapefile)
+solo_shape <- st_drop_geometry(mapa_municipios) |> filter(!codmpio %in% universo_geografico$codmpio)
+
+comparacion <- bind_rows(
+  solo_panel |> transmute(codmpio, municipio, depto, situacion = paste0("En el universo (", origen, "), NO en shapefile")),
+  solo_shape |> transmute(codmpio, municipio, depto, situacion = "En shapefile, NO en Características Generales")
+)
+guardar_reporte(comparacion, "universo_vs_shapefile.csv")
+
+cat("Universo (Características Generales):", nrow(universo_geografico), "municipios\n")
+cat("Shapefile:", nrow(mapa_municipios), "polígonos\n")
+cat("Diferencias:\n"); print(comparacion)
+```
+
+# Celda 9 — Control de calidad final
+
+```{r control_calidad}
+dm <- diccionario_maestro
+analisis <- dm |> filter(!es_identificador)
+
+verificaciones <- data.frame(
+  verificacion = c(
+    "id_unico es único",
+    "Ninguna celda de texto es NA",
+    "n_anios_faltantes = (fin - inicio + 1) - años con datos",
+    "pct_municipios entre 0 y 1",
+    "pct_departamentos entre 0 y 1",
+    "panel_origen solo tiene los 6 valores permitidos",
+    "Todas las variables tienen nombre amigable",
+    "Cobertura auxiliar solo referencia id_unico existentes",
+    "Sin nombres amigables repetidos dentro de un panel",
+    "n_municipios nunca supera el universo"
+  ),
+  resultado = c(
+    !anyDuplicated(dm$id_unico),
+    !any(vapply(dm[vapply(dm, is.character, logical(1))], anyNA, logical(1))),
+    with(analisis[analisis$anios_con_datos > 0, ],
+         all(n_anios_faltantes == (anio_fin - anio_inicio + 1L) - anios_con_datos)),
+    all(dm$pct_municipios >= 0 & dm$pct_municipios <= 1),
+    all(dm$pct_departamentos >= 0 & dm$pct_departamentos <= 1),
+    all(dm$panel_origen %in% PANELES$panel),
+    all(dm$variable_amigable != ""),
+    all(cobertura_var_mpio$id_unico %in% dm$id_unico),
+    !anyDuplicated(paste(analisis$panel_origen, analisis$variable_amigable)),
+    all(dm$n_municipios <= nrow(readRDS(file.path(RUTA_DATA, "universo_geografico.rds"))))
+  )
+)
+verificaciones$resultado <- ifelse(verificaciones$resultado, "✔ OK", "✘ FALLA")
+print(verificaciones)
+
+# Resumen por panel
+resumen_qc <- analisis |>
+  group_by(panel_origen) |>
+  summarise(variables = n(),
+            con_descripcion_pdf = sum(descripcion_larga != ""),
+            pct_descripcion = round(100 * mean(descripcion_larga != ""), 1),
+            vacias_total = sum(n_observaciones == 0),
+            cobertura_nacional = sum(cob_nacional == "Sí"),
+            leidas_como_texto = sum(tipo_dato == "Carácter"),
+            .groups = "drop")
+print(resumen_qc)
+
+# Reportes de emparejamiento Excel <-> PDF
+sin_desc <- analisis |> filter(descripcion_larga == "") |> select(panel_origen, variable_tecnica)
+pdf_sin_excel <- dicc_pdf |>
+  mutate(clave = tolower(variable_tecnica)) |>
+  anti_join(dm |> mutate(clave = tolower(variable_tecnica)) |> select(panel_origen, clave),
+            by = c("panel_origen", "clave")) |>
+  select(panel_origen, id_pdf, variable_tecnica, descripcion_larga)
+vacias <- analisis |> filter(n_observaciones == 0) |> select(panel_origen, variable_tecnica)
+nombres_repetidos <- analisis |> count(panel_origen, variable_amigable) |> filter(n > 1)
+
+guardar_reporte(sin_desc, "excel_sin_descripcion_pdf.csv")
+guardar_reporte(pdf_sin_excel, "pdf_sin_columna_excel.csv")
+guardar_reporte(vacias, "variables_totalmente_vacias.csv")
+guardar_reporte(nombres_repetidos, "nombres_amigables_repetidos.csv")
+guardar_reporte(resumen_paneles, "resumen_paneles.csv")
+
+cat("\nVariables del Excel sin descripción en el PDF:", nrow(sin_desc),
+    "\nVariables del PDF sin columna en el Excel:", nrow(pdf_sin_excel),
+    "\nVariables totalmente vacías:", nrow(vacias),
+    "\nNombres amigables repetidos dentro de un panel:", nrow(nombres_repetidos), "\n")
+
+# Tamaño de las salidas
+salidas <- list.files(RUTA_DATA, recursive = TRUE, full.names = TRUE)
+print(data.frame(archivo = sub(paste0(RUTA_DATA, "/"), "", salidas),
+                 MB = round(file.size(salidas) / 1e6, 2)))
+
+if (any(verificaciones$resultado != "✔ OK")) {
+  warning("Hay verificaciones con FALLA: revisa la tabla antes de pasar al Notebook 2.")
+} else {
+  message("\n🎉 Pre-procesamiento completo. Envía a Claude: la tabla de verificaciones, ",
+          "resumen_qc y las diferencias del universo vs. shapefile.")
+}
+```
+
+# Celda 10 — Muestra rápida para validar (opcional)
+
+```{r muestra}
+# Una variable de cada panel, para revisar a ojo los cinco bloques
+dm |>
+  filter(!es_identificador, n_observaciones > 0) |>
+  group_by(panel_origen) |>
+  slice_head(n = 1) |>
+  ungroup() |>
+  select(id_unico, variable_tecnica, variable_amigable, unidad_medida, fuente,
+         anio_inicio, anio_fin, lista_anios_faltantes, n_municipios, pct_municipios, cob_nacional)
+
+# Prueba de la tabla auxiliar: ¿Chía (25175) tiene datos de la primera variable de Salud?
+cobertura_var_mpio |>
+  filter(codmpio == "25175", id_unico == dm$id_unico[dm$panel_origen == "salud" & !dm$es_identificador][1])
+```
